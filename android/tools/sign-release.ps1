@@ -36,5 +36,15 @@ Remove-Item $aligned -Force
 
 & $Apksigner verify --verbose --print-certs $out
 if ($LASTEXITCODE -ne 0) { throw "the signed APK doesn't verify" }
+$sha = (Get-FileHash $out -Algorithm SHA256).Hash.ToLower()
+
+# update.json goes on the release next to the APK: the app reads it to find updates without GitHub's
+# rate-limited API (core/Updates.kt parseManifest).
+$gradle = Get-Content (Join-Path $project "app\build.gradle.kts") -Raw
+if ($gradle -notmatch 'versionName\s*=\s*"([0-9.]+)"') { throw "no versionName in app\build.gradle.kts" }
+$manifest = '{"version":"' + $Matches[1] + '","size":' + (Get-Item $out).Length + ',"sha256":"' + $sha + '"}'
+[IO.File]::WriteAllText((Join-Path $dist "update.json"), $manifest + "`n")
+
 Write-Host ""
-Write-Host ("SHA-256 of dist\Island.apk: " + (Get-FileHash $out -Algorithm SHA256).Hash.ToLower())
+Write-Host ("SHA-256 of dist\Island.apk: " + $sha)
+Write-Host ("dist\update.json: " + $manifest)

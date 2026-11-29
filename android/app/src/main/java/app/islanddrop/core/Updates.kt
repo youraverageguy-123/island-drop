@@ -14,6 +14,13 @@ import java.security.MessageDigest
 object Updates {
     const val REPO = "youraverageguy-123/island-drop"
     const val API = "https://api.github.com/repos/$REPO/releases/latest"
+    /**
+     * A small file attached to every release (written by tools/sign-release.ps1), served by GitHub's download
+     * servers: unlike the API (60 requests an hour per internet address, often shared by a whole mobile network),
+     * it isn't rate-limited. The API is the fallback for releases without one.
+     */
+    const val MANIFEST = "https://github.com/$REPO/releases/latest/download/update.json"
+    const val MANIFEST_NAME = "update.json"
     const val DOWNLOAD_PREFIX = "https://github.com/$REPO/releases/download/"
     const val ASSET = "Island.apk"
     const val MAX_APK_BYTES = 100L * 1024 * 1024
@@ -65,6 +72,22 @@ object Updates {
         if (hex.length != 64 || !hex.all { it in '0'..'9' || it in 'a'..'f' }) return null
         val notes = (m["body"] as? String)?.take(2000) ?: ""
         return Release(version.joinToString("."), url, size, hex, notes)
+    }
+
+    /**
+     * The release described by update.json: {"version": "1.2.2", "size": 3346601, "sha256": "<64 hex>"}. The APK's
+     * address is built from the checked version (never read from the file), the same one the API check accepts.
+     */
+    fun parseManifest(json: String): Release? {
+        if (json.length > 4096) return null
+        val m = runCatching { MiniJson.parse(json) as? Map<*, *> }.getOrNull() ?: return null
+        val version = parseVersion(m["version"] as? String ?: return null) ?: return null
+        val size = (m["size"] as? Double)?.takeIf { it == Math.floor(it) }?.toLong() ?: return null
+        if (size <= 0 || size > MAX_APK_BYTES) return null
+        val hex = (m["sha256"] as? String)?.lowercase() ?: return null
+        if (hex.length != 64 || !hex.all { it in '0'..'9' || it in 'a'..'f' }) return null
+        val v = version.joinToString(".")
+        return Release(v, "${DOWNLOAD_PREFIX}v$v/$ASSET", size, hex, "")
     }
 
     /**

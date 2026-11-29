@@ -64,13 +64,27 @@ class Updater(private val context: Context) {
             runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "0"
     }
 
-    /** The newest release if it is newer than this app, null if this app is up to date. Throws on network errors. */
+    /**
+     * The newest release if it is newer than this app, null if this app is up to date. Throws on network errors.
+     * Reads the release's update.json first (no rate limit), then GitHub's API.
+     */
     fun check(): Updates.Release? {
-        val req = Request.Builder().url(Updates.API)
-            .header("Accept", "application/vnd.github+json")
+        val fromManifest = runCatching { fetch(Updates.MANIFEST, json = false)?.let(Updates::parseManifest) }.getOrNull()
+        val release = fromManifest ?: fetch(Updates.API, json = true)?.let(Updates::parseRelease) ?: return null
+        return if (Updates.isNewer(release.version, installedVersion(context))) release else null
+    }
+
+    /** A small HTTPS answer as text, null if there is none (404). */
+    private fun fetch(url: String, json: Boolean): String? {
+        val req = Request.Builder().url(url)
+            .header("Accept", if (json) "application/vnd.github+json" else "application/json")
             .header("User-Agent", "Island-Android")
             .build()
         http.newCall(req).execute().use { res ->
+            if (res.code == 404) return null
+            if ((res.code == 403 || res.code == 429) && json) {
+                throw IOException("GitHub is limiting update checks from this network for now. Try again on Wi-Fi or in an hour.")
+            }
             if (!res.isSuccessful) throw IOException("GitHub answered ${res.code}")
             if (!res.request.url.isHttps) throw IOException("not HTTPS")
             val body = res.body ?: throw IOException("empty answer")
@@ -86,8 +100,7 @@ class Updater(private val context: Context) {
                 }
                 out.toByteArray()
             }
-            val release = Updates.parseRelease(String(bytes, Charsets.UTF_8)) ?: return null
-            return if (Updates.isNewer(release.version, installedVersion(context))) release else null
+            return String(bytes, Charsets.UTF_8)
         }
     }
 

@@ -70,6 +70,29 @@ class UpdatesTest {
         assertNull("not an object", Updates.parseRelease("[1,2]"))
     }
 
+    @Test fun readsTheUpdateManifest() {
+        val r = Updates.parseManifest("""{"version":"1.2.2","size":3346601,"sha256":"${goodDigest.uppercase()}"}""")
+        assertNotNull(r)
+        assertEquals("1.2.2", r!!.version)
+        assertEquals(3346601L, r.size)
+        assertEquals(goodDigest, r.sha256)
+        // The download address is built from the checked version, never taken from the file.
+        assertEquals("https://github.com/youraverageguy-123/island-drop/releases/download/v1.2.2/Island.apk", r.url)
+        val withUrl = Updates.parseManifest("""{"version":"1.2.2","size":1,"sha256":"$goodDigest","url":"https://evil.example/x.apk"}""")
+        assertEquals("https://github.com/youraverageguy-123/island-drop/releases/download/v1.2.2/Island.apk", withUrl!!.url)
+    }
+
+    @Test fun refusesBadManifests() {
+        assertNull("odd version", Updates.parseManifest("""{"version":"1.2.2/../x","size":1,"sha256":"$goodDigest"}"""))
+        assertNull("pre-release", Updates.parseManifest("""{"version":"1.3-beta","size":1,"sha256":"$goodDigest"}"""))
+        assertNull("no digest", Updates.parseManifest("""{"version":"1.2.2","size":1}"""))
+        assertNull("short digest", Updates.parseManifest("""{"version":"1.2.2","size":1,"sha256":"abcd"}"""))
+        assertNull("zero size", Updates.parseManifest("""{"version":"1.2.2","size":0,"sha256":"$goodDigest"}"""))
+        assertNull("too big", Updates.parseManifest("""{"version":"1.2.2","size":${200L * 1024 * 1024},"sha256":"$goodDigest"}"""))
+        assertNull("not json", Updates.parseManifest("<html>Not Found</html>"))
+        assertNull("huge", Updates.parseManifest("{\"version\":\"" + "1".repeat(5000) + "\"}"))
+    }
+
     @Test fun twoApkAssetsAreRefused() {
         val two = release().replace("\"assets\":[{", "\"assets\":[{\"name\":\"Island.apk\",\"size\":1,\"digest\":\"sha256:$goodDigest\",\"browser_download_url\":\"https://github.com/youraverageguy-123/island-drop/releases/download/v1.1.0/Island.apk\"},{")
         assertNull(Updates.parseRelease(two))

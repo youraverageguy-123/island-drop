@@ -83,6 +83,9 @@ commit them (`.gitignore` blocks `*.jks` and `*.keystore`). Without them no late
 people already have.
 
 **Every release:** raise `versionCode` and `versionName` in `app/build.gradle.kts`, then build and sign as above.
+Attach both `dist\Island.apk` and `dist\update.json` (written by `sign-release.ps1`) to the GitHub release. The app
+finds updates through `update.json`, because GitHub's API allows only 60 checks an hour per internet address (a whole
+mobile network can share one). It falls back to the API for releases without it.
 The release build is shrunk with R8 (`app/proguard-rules.pro`), about 3 MB; the unit tests run on the debug build,
 so try a release build on a phone before publishing it.
 
