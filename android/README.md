@@ -3,7 +3,15 @@
 The native phone app for Island Drop. It replaces the web app (`relay/public/`) on the phone for the parts a
 web app can't do:
 
-- **Share → Island sends straight away**, with a progress notification and Cancel.
+- **Home, History and Settings** tabs in the island's black-and-pill look. Home has big Send buttons (photos,
+  files, clipboard, typed text), live transfers with speed and time left, and recent items with one-tap Copy.
+- **Copy anything you received:** a Copy button on every history item, in the notification and on the pop-up
+  card; swipe an item right to copy it. Images from the PC are copied as they arrive (switch: **Copy received
+  images**), ready to paste into WhatsApp, Gboard or any app that takes pasted images.
+- **History** with search, filters (sent, received, images, files, text), a photo grid, a detail view with a
+  large preview, swipe left to remove (with Undo), and long-press to select several.
+- **Share → Island sends straight away** and shows a sheet with what is going, progress, speed and time left
+  (close it any time; the notification keeps the progress and Cancel).
 - **Files from the PC arrive while the app is closed.** A small card pops up at the top of the **home screen**.
   Anywhere else (another app, or the lock screen) you get a heads-up notification. Both have **Pause** and
   **Decline**. Doing nothing accepts. Declining stops the transfer, deletes it from the relay, and leaves nothing
@@ -75,6 +83,8 @@ commit them (`.gitignore` blocks `*.jks` and `*.keystore`). Without them no late
 people already have.
 
 **Every release:** raise `versionCode` and `versionName` in `app/build.gradle.kts`, then build and sign as above.
+The release build is shrunk with R8 (`app/proguard-rules.pro`), about 3 MB; the unit tests run on the debug build,
+so try a release build on a phone before publishing it.
 
 ## Tests
 ```powershell

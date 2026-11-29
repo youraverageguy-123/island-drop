@@ -233,6 +233,25 @@ console.log("galaxy buds core");
   check(/all buds checks passed/.test(out), "the buds core test ran to the end");
 }
 
+// 4c. Clipboard payloads for "Copy" on a received file (CF_HDROP and CF_DIB layouts).
+console.log("clipboard payloads");
+{
+  const cm = /\/\/ ==ClipCore begin==[\s\S]*?\/\/ ==ClipCore end==/.exec(mod);
+  if (!cm) throw new Error("ClipCore block not found in the mod");
+  writeFileSync(join(here, "build", "clip_core.inc"), cm[0]);
+  const clipExe = join(here, "build", "clip_test.exe");
+  execFileSync(join(compiler, "bin", "clang++.exe"), [
+    "-target", "x86_64-w64-mingw32", "-std=c++23", "-O1", "-static", "-Wall", "-Wextra",
+    join(here, "clip_test.cpp"), "-o", clipExe,
+  ], { stdio: "inherit", cwd: here });
+  let out;
+  try { out = execFileSync(clipExe, { encoding: "utf8" }); } catch (e) { out = String(e.stdout || ""); }
+  for (const line of out.split("\n").map((l) => l.trim()).filter((l) => /^(ok|FAIL) /.test(l))) {
+    check(line.startsWith("ok "), line.replace(/^(ok|FAIL) /, ""));
+  }
+  check(/all clip checks passed/.test(out), "the clipboard payload test ran to the end");
+}
+
 // 5. A hostile / flaky relay (a local mock speaking the same API).
 console.log("mock relay");
 {

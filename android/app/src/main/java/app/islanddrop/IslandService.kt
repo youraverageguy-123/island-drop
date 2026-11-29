@@ -20,16 +20,21 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.OpenableColumns
+import android.util.Size
 import app.islanddrop.core.InboxItem
 import app.islanddrop.core.IslandCrypto
 import app.islanddrop.core.MiniJson
+import app.islanddrop.core.Pretty
+import app.islanddrop.core.RateMeter
 import app.islanddrop.core.Relay
 import app.islanddrop.core.RelayError
 import app.islanddrop.core.SafeName
@@ -77,10 +82,14 @@ class IslandService : Service() {
         const val EXTRA_ID = "id"
         const val EXTRA_TEXT = "text"
         const val EXTRA_SHARE = "share"
+        const val EXTRA_BATCH = "batch"
 
-        @Volatile var status: String = "Not running"
-            private set
-        @Volatile var listener: (() -> Unit)? = null
+        val status: String get() = IslandState.status.value
+
+        /** Pause / resume / decline a receive, or cancel a send, by its history id (from the app's screens). */
+        fun control(context: Context, action: String, id: String) {
+            runCatching { context.startService(Intent(context, IslandService::class.java).setAction(action).putExtra(EXTRA_ID, id)) }
+        }
 
         fun start(context: Context) {
             context.startForegroundService(Intent(context, IslandService::class.java))
@@ -94,7 +103,6 @@ class IslandService : Service() {
     private val waitingAccept = ConcurrentHashMap<String, Pair<InboxItem, IslandCrypto.Meta>>()
     private val receiving = ConcurrentHashMap<String, TransferControl>()
     private val sending = ConcurrentHashMap<String, TransferControl>()
-    private val texts = ConcurrentHashMap<String, String>()
     // noncePrefixes queued, waiting for Accept or receiving: a relay listing one message under several ids
     // must not get it saved twice.
     private val activePrefixes = ConcurrentHashMap.newKeySet<String>()
@@ -180,7 +188,7 @@ class IslandService : Service() {
             ACTION_CANCEL_SEND -> id?.let { sending[it]?.cancel() }
             ACTION_STOP_RING -> stopRinging()
             ACTION_COPY -> id?.let { key ->
-                texts[key]?.let { getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Island", it)) }
+                Stores.history(this).all().firstOrNull { it.id == key }?.let { Clip.copy(this, it) }
             }
             ACTION_UNPAIR -> scope.launch {
                 pairs.load()?.relay()?.unpair()
@@ -194,9 +202,8 @@ class IslandService : Service() {
     }
 
     private fun setStatus(s: String) {
-        status = s
+        IslandState.setStatus(s)
         if (s != "Not running") Notices.nm(this).notify(Notices.ID_CONNECTION, Notices.connection(this, s))
-        listener?.invoke()
     }
 
     // ── connection ────────────────────────────────────────────────────────────
@@ -370,10 +377,10 @@ class IslandService : Service() {
                 seen.add(meta.noncePrefix, meta.t)               // remembered before the relay forgets it
                 relay.delete(item.id)
                 val text = String(out.toByteArray(), Charsets.UTF_8)
-                texts[item.id] = text
-                ui.text(text)
-                remember(ReceivedHistory.Entry(item.id, name, meta.size, "text/plain", System.currentTimeMillis(), null, null,
-                    text.take(ReceivedHistory.TEXT_MAX)))
+                val entry = ReceivedHistory.Entry(item.id, name, meta.size, "text/plain", System.currentTimeMillis(), null, null,
+                    text.take(ReceivedHistory.TEXT_MAX))
+                remember(entry)                                  // first: the notification's Copy finds it by id
+                ui.text(entry.copy(text = text))
             } else {
                 val resume = resumePoint(item.id, meta)
                 val startPart = resume?.second ?: 1
@@ -390,9 +397,10 @@ class IslandService : Service() {
                 seen.add(meta.noncePrefix, meta.t)               // remembered before the relay forgets it
                 relay.delete(item.id)
                 val mime = saver.mimeFor(name, meta.mime)
-                ui.saved(target!!.label, uri, mime)
-                remember(ReceivedHistory.Entry(item.id, saver.displayName(uri) ?: name, meta.size, mime,
-                    System.currentTimeMillis(), uri, target!!.label, null))
+                val entry = ReceivedHistory.Entry(item.id, saver.displayName(uri) ?: name, meta.size, mime,
+                    System.currentTimeMillis(), uri, target!!.label, null)
+                remember(entry)                                  // first: Copy (card, notification) finds it by id
+                ui.saved(entry, target!!.label)
             }
         } catch (e: TransferError) {
             when (e.code) {
@@ -426,7 +434,6 @@ class IslandService : Service() {
 
     private fun remember(e: ReceivedHistory.Entry) {
         runCatching { Stores.history(this).add(e) }
-        listener?.invoke()
     }
 
     // ── sending (share sheet) ─────────────────────────────────────────────────
@@ -434,12 +441,15 @@ class IslandService : Service() {
         // Files arrive already open (see SendActivity: the sharing app's read grant ends with that activity).
         val files = intent.getStringExtra(EXTRA_SHARE)?.let(ShareHandoff::take).orEmpty()
         val text = intent.getStringExtra(EXTRA_TEXT)
+        val batch = intent.getStringExtra(EXTRA_BATCH)
         scope.launch {
             val pairing = pairs.load()
             if (pairing == null) { files.forEach { it.close() }; return@launch }
-            for (file in files) {
+            for ((index, file) in files.withIndex()) {
                 // A shared file can be anything another app chose: failing to read it must not crash the service.
-                runCatching { sendShared(pairing, file) }.onFailure { e ->
+                runCatching { sendShared(pairing, file, batch, index) }.onFailure { e ->
+                    batch?.let { b -> IslandState.batchResult(IslandState.Transfer("x", b, file.name, file.mime, true, file.size,
+                        index = index, phase = IslandState.Phase.Failed, message = if (e is SecurityException) "Island isn't allowed to read it" else (e.message ?: "Can't read it"))) }
                     Notices.nm(this@IslandService).notify(notifIds.incrementAndGet(), Notification.Builder(this@IslandService, Notices.CH_ACTIVITY)
                         .setSmallIcon(R.drawable.ic_stat_island)
                         .setContentTitle("Couldn't send ${file.name}")
@@ -448,18 +458,18 @@ class IslandService : Service() {
                         .build())
                 }
             }
-            if (!text.isNullOrBlank()) runCatching { sendText(pairing, text) }
+            if (!text.isNullOrBlank()) runCatching { sendText(pairing, text, batch, files.size) }
         }
     }
 
-    private fun sendText(pairing: PairStore.Pairing, text: String) {
+    private fun sendText(pairing: PairStore.Pairing, text: String, batch: String?, index: Int = -1) {
         val bytes = text.toByteArray(Charsets.UTF_8)
         val isUrl = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE).matches(text.trim())
         send(pairing, if (isUrl) "shared-link.txt" else "shared-text.txt", if (isUrl) "text/uri-list" else "text/plain",
-            "text", bytes.size.toLong(), text) { bytes.inputStream() }
+            "text", bytes.size.toLong(), text, batch, index) { bytes.inputStream() }
     }
 
-    private fun sendShared(pairing: PairStore.Pairing, file: ShareHandoff.Item) {
+    private fun sendShared(pairing: PairStore.Pairing, file: ShareHandoff.Item, batch: String?, index: Int) {
         var temp: File? = null
         try {
             var size = file.size
@@ -470,7 +480,7 @@ class IslandService : Service() {
                 file.fd.createInputStream().use { i -> t.outputStream().use { i.copyTo(it) } }
                 size = t.length()
             }
-            send(pairing, file.name, file.mime, "file", size) { temp?.inputStream() ?: file.fd.createInputStream() }
+            send(pairing, file.name, file.mime, "file", size, null, batch, index) { temp?.inputStream() ?: file.fd.createInputStream() }
         } finally {
             file.close()
             temp?.delete()
@@ -478,20 +488,27 @@ class IslandService : Service() {
     }
 
     private fun send(pairing: PairStore.Pairing, name: String, mime: String, kind: String, size: Long, text: String? = null,
-                     open: () -> InputStream) {
+                     batch: String? = null, index: Int = -1, open: () -> InputStream) {
         val key = "send-${System.nanoTime()}"
         val control = TransferControl()
         sending[key] = control
+        val rate = RateMeter()
+        val main = Handler(Looper.getMainLooper())
+        IslandState.transfer(key) { IslandState.Transfer(key, batch, if (kind == "text") (text ?: name).take(80) else name, mime,
+            outgoing = true, total = size, index = index) }
+        fun ended(phase: IslandState.Phase, message: String? = null) {
+            IslandState.transfer(key) { it?.copy(phase = phase, message = message, done = if (phase == IslandState.Phase.Done) size else it.done) }
+            IslandState.transfers.value[key]?.let { IslandState.batchResult(it) }
+            main.postDelayed({ IslandState.remove(key) }, 5_000)
+        }
         // In the list right away as "Sending…", then "Waiting for the PC", then "Delivered" once the PC has it.
         val history = Stores.history(this)
         runCatching {
             history.add(ReceivedHistory.Entry(key, name, size, mime, System.currentTimeMillis(), null, null,
                 text?.take(ReceivedHistory.TEXT_MAX), dir = "out", status = "sending"))
         }
-        listener?.invoke()
         fun mark(status: String, msgId: String? = null) {
             runCatching { history.update(key) { it.copy(status = status, msgId = msgId ?: it.msgId) } }
-            listener?.invoke()
         }
         val n = notifIds.incrementAndGet()
         val nm = Notices.nm(this)
@@ -500,6 +517,7 @@ class IslandService : Service() {
                 .setSmallIcon(R.drawable.ic_stat_island)
                 .setContentTitle(name)
                 .setContentText(text)
+                .setContentIntent(Notices.openApp(this))
                 .setOnlyAlertOnce(true)
                 .setOngoing(ongoing)
             if (ongoing) {
@@ -517,16 +535,24 @@ class IslandService : Service() {
             val msgId = open().use { input ->
                 Transfers.send(pairing.relay(), pairing.keys.encKey, input, size, kind, name, mime, { sent, total, waiting ->
                     val now = System.currentTimeMillis()
+                    rate.add(now, sent)
                     if (now - lastPost > 500 || sent == total) {
                         lastPost = now
                         val pct = if (total > 0) (sent * 100 / total) else 100
-                        post(if (waiting) "$pct% · waiting for the PC to catch up" else "Sending to your PC · $pct%",
+                        val speed = Pretty.progressLine(rate.bytesPerSec, rate.secondsLeft(sent, total))
+                        IslandState.transfer(key) {
+                            it?.copy(done = sent, bytesPerSec = rate.bytesPerSec, secondsLeft = rate.secondsLeft(sent, total),
+                                phase = if (waiting) IslandState.Phase.Waiting else IslandState.Phase.Running)
+                        }
+                        post(if (waiting) "$pct% · waiting for the PC to catch up"
+                             else listOf("Sending to your PC · $pct%", speed).filter { it.isNotEmpty() }.joinToString(" · "),
                             if (total > 0) sent.toFloat() / total else 1f, true)
                     }
                 }, control)
             }
             post("Sent to your PC ✓", 1f, false)
             mark("sent", msgId)
+            ended(IslandState.Phase.Done)
             // The PC says "received" over the socket; if that was missed, look at its inbox a little later.
             scope.launch { delay(20_000L); checkDelivered() }
             scope.launch { delay(3 * 60_000L); checkDelivered() }
@@ -539,6 +565,7 @@ class IslandService : Service() {
             }
             post(msg, 0f, false)
             mark(if (cancelled) "cancelled" else "failed")
+            ended(if (cancelled) IslandState.Phase.Cancelled else IslandState.Phase.Failed, msg)
         } finally {
             sending.remove(key)
             holdAwake(false)
@@ -650,7 +677,6 @@ class IslandService : Service() {
                 changed = true
             }
         }
-        if (changed) listener?.invoke()
     }
 
     /**
@@ -668,7 +694,6 @@ class IslandService : Service() {
             if (e.msgId in waiting) continue
             history.update(e.id) { it.copy(status = if (now - e.at > 23L * 3600_000L) "expired" else "delivered") }
         }
-        listener?.invoke()
     }
 
     // ── Ring my phone ─────────────────────────────────────────────────────────
@@ -773,7 +798,8 @@ fun formatBytes(n: Long): String {
 
 /**
  * How one incoming file is shown: the small card when the home screen (or Island) is on screen, otherwise a
- * heads-up notification. Both offer Pause and Decline; doing nothing accepts.
+ * heads-up notification. Both offer Pause and Decline; doing nothing accepts. Progress, speed and time left also
+ * go to IslandState for the app's Home screen. Once saved: Copy / Open / Share.
  */
 private val SAFE_LINK = Regex("^https?://[A-Za-z0-9._~:/?#\\[\\]@!$&'()*+,;=%-]+$", RegexOption.IGNORE_CASE)
 
@@ -789,24 +815,41 @@ class ReceiveUi(
     private val sizeText = formatBytes(meta.size)
     private val useCard = Prefs(service).popupOnHome && HomeScreen.showCardNow(service)
     private val card = if (useCard) PopupCard(service, { if (control.paused) control.resume() else control.pause() }, { control.cancel() }) else null
+    private val main = Handler(Looper.getMainLooper())
+    private val rate = RateMeter()
     private var fraction = 0f
+    private var bytes = 0L
     private var lastPost = 0L
     private val title = if (meta.kind == "text") "Text from your PC" else "From your PC"
 
+    init {
+        IslandState.transfer(id) { IslandState.Transfer(id, null, name, meta.mime, outgoing = false, total = meta.size) }
+    }
+
     fun start() {
-        card?.show(title, name, "$sizeText · receiving")
+        card?.show(title, name, "$sizeText · receiving", if (meta.kind == "text") "TEXT" else name.substringAfterLast('.', ""))
         post(alert = card == null)
     }
 
     fun progress(done: Int, total: Int) {
         fraction = if (total > 0) done.toFloat() / total else 1f
+        bytes = if (done >= total) meta.size else minOf(meta.size, done.toLong() * IslandCrypto.CHUNK)
         val now = System.currentTimeMillis()
+        rate.add(now, bytes)
         if (now - lastPost > 400 || done == total) { lastPost = now; refresh() }
     }
 
+    private fun line(): String =
+        if (control.paused) "$sizeText · paused"
+        else listOf("${(fraction * 100).toInt()}% of $sizeText", Pretty.progressLine(rate.bytesPerSec, rate.secondsLeft(bytes, meta.size)))
+            .filter { it.isNotEmpty() }.joinToString(" · ")
+
     fun refresh() {
-        val pct = (fraction * 100).toInt()
-        card?.update(if (control.paused) "$sizeText · paused" else "$sizeText · receiving $pct%", fraction, control.paused)
+        IslandState.transfer(id) {
+            it?.copy(done = bytes, bytesPerSec = rate.bytesPerSec, secondsLeft = rate.secondsLeft(bytes, meta.size),
+                phase = if (control.paused) IslandState.Phase.Paused else IslandState.Phase.Running)
+        }
+        card?.update(line(), fraction, control.paused)
         post(alert = false)
     }
 
@@ -815,7 +858,8 @@ class ReceiveUi(
         val b = Notification.Builder(service, if (card != null) Notices.CH_ACTIVITY else Notices.CH_INCOMING)
             .setSmallIcon(R.drawable.ic_stat_island)
             .setContentTitle("$title · $name")
-            .setContentText(if (control.paused) "$sizeText · paused" else "$sizeText · receiving ${(fraction * 100).toInt()}%")
+            .setContentText(line())
+            .setContentIntent(Notices.openApp(service))
             .setProgress(1000, (fraction * 1000).toInt(), false)
             .setOngoing(true)
             .setOnlyAlertOnce(!alert)
@@ -827,21 +871,44 @@ class ReceiveUi(
         nm.notify(notifId, b.build())
     }
 
-    fun saved(where: String, uri: Uri, mime: String) {
-        card?.finish("$sizeText · saved to $where ✓", 2500)
-        val open = PendingIntent.getActivity(service, notifId, OpenActivity.intent(service, uri, mime, name),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        nm.notify(notifId, Notification.Builder(service, Notices.CH_ACTIVITY)
-            .setSmallIcon(R.drawable.ic_stat_island)
-            .setContentTitle("Saved $name")
-            .setContentText("to $where · $sizeText")
-            .setContentIntent(open)
-            .setAutoCancel(true)
-            .setTimeoutAfter(60_000)
-            .build())
+    private fun finished(phase: IslandState.Phase, message: String? = null) {
+        IslandState.transfer(id) { it?.copy(phase = phase, done = if (phase == IslandState.Phase.Done) meta.size else it.done, message = message) }
+        main.postDelayed({ IslandState.remove(id) }, 5_000)
     }
 
-    fun text(text: String) {
+    /** A saved file. Images go onto the clipboard straight away when that setting is on. */
+    fun saved(entry: ReceivedHistory.Entry, where: String) {
+        finished(IslandState.Phase.Done)
+        val uri = entry.uri ?: return
+        val visual = entry.mime.startsWith("image/") || entry.mime.startsWith("video/")
+        val copied = entry.mime.startsWith("image/") && Prefs(service).autoCopyImages && Clip.copy(service, entry, toast = false)
+        val preview = if (visual) runCatching { service.contentResolver.loadThumbnail(uri, Size(720, 720), null) }.getOrNull() else null
+        card?.thumbnail(preview)
+        card?.offer(if (copied) "Copied · paste anywhere" else "$sizeText · saved to $where", listOf(
+            "Copy" to { Clip.copy(service, entry) },
+            "Open" to { runCatching { service.startActivity(OpenActivity.intent(service, uri, entry.mime, entry.name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } },
+        ), 7000)
+        val open = PendingIntent.getActivity(service, notifId, OpenActivity.intent(service, uri, entry.mime, entry.name),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val b = Notification.Builder(service, Notices.CH_ACTIVITY)
+            .setSmallIcon(R.drawable.ic_stat_island)
+            .setContentTitle(if (copied) "Copied $name" else "Saved $name")
+            .setContentText(if (copied) "Ready to paste · saved to $where" else "to $where · $sizeText")
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setTimeoutAfter(120_000)
+            .addAction(Notification.Action.Builder(null, "Copy", Notices.serviceAction(service, IslandService.ACTION_COPY, id, notifId * 10 + 3)).build())
+            .addAction(Notification.Action.Builder(null, "Open", open).build())
+            .addAction(Notification.Action.Builder(null, "Share", Notices.share(service, entry, notifId * 10 + 5)).build())
+        if (preview != null) {
+            b.setLargeIcon(preview).setStyle(Notification.BigPictureStyle().bigPicture(preview).bigLargeIcon(null as android.graphics.drawable.Icon?))
+        }
+        nm.notify(notifId, b.build())
+    }
+
+    fun text(entry: ReceivedHistory.Entry) {
+        finished(IslandState.Phase.Done)
+        val text = entry.text ?: return
         // On the clipboard right away, ready to paste (writing it is allowed from the background).
         val copied = runCatching {
             service.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("From your PC", text))
@@ -862,8 +929,9 @@ class ReceiveUi(
             .addAction(Notification.Action.Builder(null, "Copy", Notices.serviceAction(service, IslandService.ACTION_COPY, id, notifId * 10 + 3)).build())
         if (isUrl) {
             val view = PendingIntent.getActivity(service, notifId * 10 + 4,
-                Intent(Intent.ACTION_VIEW, Uri.parse(text.trim())).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE)
-            b.addAction(Notification.Action.Builder(null, "Open", view).build())
+                Intent(Intent.ACTION_VIEW, Uri.parse(text.trim())).addCategory(Intent.CATEGORY_BROWSABLE)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE)
+            b.addAction(Notification.Action.Builder(null, "Open link", view).build())
         }
         nm.notify(notifId, b.build())
     }
@@ -885,11 +953,13 @@ class ReceiveUi(
     }
 
     fun declined() {
+        finished(IslandState.Phase.Cancelled)
         card?.finish("Declined · not saved", 1500)
         nm.cancel(notifId)
     }
 
     fun failed(message: String) {
+        finished(IslandState.Phase.Failed, message)
         card?.finish(message, 4000)
         nm.notify(notifId, Notification.Builder(service, Notices.CH_ACTIVITY)
             .setSmallIcon(R.drawable.ic_stat_island)

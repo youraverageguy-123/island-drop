@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
+import android.content.ComponentName
 import android.content.Intent
 
 /** Notification channels and builders. */
@@ -48,6 +49,11 @@ object Notices {
             .setContentIntent(openApp(context))
             .setAutoCancel(true)
             .build()
+
+    /** Share a received item with another app (Island itself left out: it would send it straight back). */
+    fun share(context: Context, e: ReceivedHistory.Entry, request: Int): PendingIntent =
+        PendingIntent.getActivity(context, request, Clip.shareIntent(context, e).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
 
     fun openApp(context: Context): PendingIntent = PendingIntent.getActivity(context, 0,
         Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),

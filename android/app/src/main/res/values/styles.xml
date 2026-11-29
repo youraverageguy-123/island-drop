@@ -22,6 +22,14 @@
         <item name="android:windowNoDisplay">true</item>
     </style>
 
+    <!-- Share › Island: a sheet over the sharing app (drawn by Compose, which also dims behind it). -->
+    <style name="Sheet" parent="android:Theme.Translucent.NoTitleBar">
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+    </style>
+
     <!-- Invisible, but may wait for another screen (Settings) and come back. -->
     <style name="Clear" parent="android:Theme.Translucent.NoTitleBar">
         <item name="android:windowAnimationStyle">@null</item>

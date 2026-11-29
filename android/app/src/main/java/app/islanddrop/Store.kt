@@ -89,6 +89,21 @@ class Prefs(context: Context) {
         get() = p.getBoolean("openLinks", false)
         set(v) = p.edit().putBoolean("openLinks", v).apply()
 
+    /** Put images received from the PC on the clipboard as they arrive, ready to paste. */
+    var autoCopyImages: Boolean
+        get() = p.getBoolean("autoCopyImages", true)
+        set(v) = p.edit().putBoolean("autoCopyImages", v).apply()
+
+    /** The guided permission setup has been shown once (the Home banner covers anything still missing). */
+    var onboarded: Boolean
+        get() = p.getBoolean("onboarded", false)
+        set(v) = p.edit().putBoolean("onboarded", v).apply()
+
+    /** History shows images as a grid. */
+    var historyGrid: Boolean
+        get() = p.getBoolean("historyGrid", false)
+        set(v) = p.edit().putBoolean("historyGrid", v).apply()
+
     /** Look for a newer Island on GitHub once a day. */
     var autoUpdate: Boolean
         get() = p.getBoolean("autoUpdate", true)
@@ -166,6 +181,20 @@ class ReceivedHistory(private val file: File) {
     fun remove(id: String) { val list = load(); if (list.removeAll { it.id == id }) save(list) }
 
     @Synchronized
+    fun removeAll(ids: Set<String>) { val list = load(); if (list.removeAll { it.id in ids }) save(list) }
+
+    /** Puts a removed entry back where it was (newest first, by time), for Undo. */
+    @Synchronized
+    fun restore(e: Entry) {
+        val list = load()
+        list.removeAll { it.id == e.id }
+        val at = list.indexOfFirst { it.at < e.at }.let { if (it < 0) list.size else it }
+        list.add(at, e)
+        while (list.size > MAX) list.removeAt(list.size - 1)
+        save(list)
+    }
+
+    @Synchronized
     fun clear() = save(mutableListOf())
 
     private fun load(): MutableList<Entry> {
@@ -191,8 +220,20 @@ class ReceivedHistory(private val file: File) {
         return list
     }
 
+    // The list is up to 300 entries with texts of up to 64 KB: it's written on one background thread (latest wins),
+    // never on the caller's (often the UI) thread. The cache is the truth in the meantime.
+    private val writer = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val pending = java.util.concurrent.atomic.AtomicReference<List<Entry>?>(null)
+
     private fun save(list: MutableList<Entry>) {
         cache = list
+        IslandState.historyChanged()
+        if (pending.getAndSet(list.toList()) == null) {
+            writer.execute { pending.getAndSet(null)?.let { write(it) } }
+        }
+    }
+
+    private fun write(list: List<Entry>) {
         val arr = org.json.JSONArray()
         for (e in list) arr.put(org.json.JSONObject().apply {
             put("id", e.id); put("name", e.name); put("size", e.size); put("mime", e.mime); put("at", e.at)

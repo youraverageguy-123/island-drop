@@ -554,6 +554,9 @@ We love community contributions! To ensure high-quality updates, please follow t
   - IslandDropOpenLinks: false
     $name: Island Drop opens links from your phone
     $description: A link you share from the phone opens in your default browser straight away, instead of waiting on the island's Open button. Only web links (http and https) from your paired phone; anything else is handled as before.
+  - IslandDropCopyImages: true
+    $name: Island Drop copies received images
+    $description: A photo or screenshot from the phone goes straight onto the clipboard, ready to paste into a chat, a document or Paint, like text from the phone already does. Every received file also has a Copy button on its pill.
   - IslandDropAddToTray: true
     $name: Island Drop puts received files on the File Tray
     $description: Also adds every file from the phone to the File Tray shelf, ready to drag somewhere. Turn off if you only want them in the save folder. Shared text and links always go to the tray.
@@ -2686,6 +2689,83 @@ inline bool Apply(uint8_t id, const uint8_t* p, size_t n, Reading* r) {
 }  // namespace BudsCore
 // ==BudsCore end==
 
+// ==ClipCore begin==
+// Clipboard payloads for "Copy" on a received file, built as plain bytes so they can be unit-tested
+// (mod/test/clip_test.cpp). Windows layouts: DROPFILES (shlobj.h) and BITMAPINFOHEADER (wingdi.h).
+namespace ClipCore {
+
+inline void PutU32(std::vector<uint8_t>* out, uint32_t v) {
+    for (int i = 0; i < 4; ++i) out->push_back(uint8_t(v >> (8 * i)));
+}
+
+// CF_HDROP: DROPFILES {pFiles = 20, pt = 0,0, fNC = 0, fWide = 1}, then each path as UTF-16 with its NUL,
+// then one more NUL. Empty if there is no path or a path is empty or contains a NUL.
+inline std::vector<uint8_t> DropFilesBlob(const std::vector<std::wstring>& paths) {
+    std::vector<uint8_t> out;
+    if (paths.empty()) return out;
+    for (const std::wstring& p : paths) {
+        if (p.empty() || p.find(L'\0') != std::wstring::npos) return out;
+    }
+    PutU32(&out, 20);  // pFiles: the list starts right after this header
+    PutU32(&out, 0);   // pt.x
+    PutU32(&out, 0);   // pt.y
+    PutU32(&out, 0);   // fNC
+    PutU32(&out, 1);   // fWide: UTF-16 paths
+    const auto putChar = [&out](wchar_t c) {
+        out.push_back(uint8_t(uint16_t(c) & 0xFF));
+        out.push_back(uint8_t(uint16_t(c) >> 8));
+    };
+    for (const std::wstring& p : paths) {
+        for (wchar_t c : p) putChar(c);
+        putChar(L'\0');
+    }
+    putChar(L'\0');
+    return out;
+}
+
+// CF_DIB from top-down 32-bit BGRA pixels: BITMAPINFOHEADER (40 bytes, height > 0 = bottom-up rows, 32 bpp,
+// BI_RGB) followed by the rows bottom first, as most apps expect. Empty on bad sizes.
+inline std::vector<uint8_t> DibFromBgra(uint32_t width, uint32_t height, const std::vector<uint8_t>& bgra) {
+    std::vector<uint8_t> out;
+    if (width == 0 || height == 0 || width > 16384 || height > 16384 ||
+        bgra.size() != size_t(width) * height * 4) {
+        return out;
+    }
+    const size_t stride = size_t(width) * 4;
+    out.reserve(40 + bgra.size());
+    PutU32(&out, 40);                          // biSize
+    PutU32(&out, width);                       // biWidth
+    PutU32(&out, height);                      // biHeight (positive: bottom-up)
+    out.push_back(1); out.push_back(0);        // biPlanes
+    out.push_back(32); out.push_back(0);       // biBitCount
+    PutU32(&out, 0);                           // biCompression = BI_RGB
+    PutU32(&out, uint32_t(bgra.size()));       // biSizeImage
+    PutU32(&out, 2835); PutU32(&out, 2835);    // 72 dpi
+    PutU32(&out, 0); PutU32(&out, 0);          // biClrUsed, biClrImportant
+    for (uint32_t row = height; row-- > 0;) {
+        const uint8_t* src = bgra.data() + size_t(row) * stride;
+        out.insert(out.end(), src, src + stride);
+    }
+    return out;
+}
+
+// Images Windows can decode and apps can paste as a picture, by extension (case-insensitive).
+inline bool IsPastableImage(const std::wstring& path) {
+    const size_t dot = path.find_last_of(L'.');
+    const size_t slash = path.find_last_of(L"\\/");
+    if (dot == std::wstring::npos || (slash != std::wstring::npos && dot < slash)) return false;
+    std::wstring ext = path.substr(dot + 1);
+    for (wchar_t& c : ext) c = (c >= L'A' && c <= L'Z') ? wchar_t(c - L'A' + L'a') : c;
+    static const wchar_t* kImages[] = {L"png", L"jpg", L"jpeg", L"gif", L"bmp", L"webp", L"jfif"};
+    for (const wchar_t* e : kImages) {
+        if (ext == e) return true;
+    }
+    return false;
+}
+
+}  // namespace ClipCore
+// ==ClipCore end==
+
 namespace {
 
 constexpr wchar_t kWindowClass[] = L"Windhawk.DynamicIslandForWindows";
@@ -2699,6 +2779,8 @@ constexpr UINT WM_APP_MOUSE_WAKE = WM_APP + 0x446;
 constexpr UINT WM_APP_APPLY_HOTKEY = WM_APP + 0x447;
 constexpr UINT WM_APP_APPLY_BACKDROP = WM_APP + 0x448;
 constexpr UINT WM_APP_OPEN_LINK = WM_APP + 0x449;  // lParam: new std::wstring*, freed by the window
+constexpr UINT WM_APP_COPY_FILE = WM_APP + 0x44A;  // lParam: new std::wstring* (a received image), freed by the window
+constexpr UINT WM_APP_CLIPBOARD_READY = WM_APP + 0x44B;  // lParam: new ClipPayload* from the copy worker
 constexpr int ID_HIDE_SHOW_HOTKEY = 1;
 constexpr int ID_LOOKUP_HOTKEY = 2;
 constexpr int ID_SEND_CLIP_HOTKEY = 3;
@@ -3312,6 +3394,7 @@ struct Settings {
     bool phoneBattery = true;          // Modules.IslandDropPhoneBattery: the phone's battery chip and pills
     bool islandDropClipboardSync = false; // Modules.IslandDropClipboardSync: copied text goes to the phone
     bool islandDropOpenLinks = false;  // Modules.IslandDropOpenLinks: links from the phone open right away
+    bool islandDropCopyImages = true;  // Modules.IslandDropCopyImages: received images go onto the clipboard
 
     // ── Media auto-expand exclusions (#62) ───────────────────────────────────
     std::vector<std::wstring> mediaExpandBlocklist;
@@ -3733,6 +3816,7 @@ struct DropPairSnapshot {
 // Layout of the Island Drop pill, shared by DrawDrop and the click hit test.
 namespace DropLayout {
     constexpr float kWidth = 360.0f;
+    constexpr float kWidth3 = 410.0f;  // a received file: Copy, Open, Show
     constexpr float kHeight = 64.0f;
     constexpr float kBtnW = 58.0f;
     constexpr float kBtnH = 28.0f;
@@ -3843,10 +3927,10 @@ struct MicDotHitGeometry {
 };
 MicDotHitGeometry g_micDotHit;
 
-// Buttons on the Island Drop pill: Open + Show in folder for a saved file, Open for a link.
+// Buttons on the Island Drop pill: Copy + Open + Show in folder for a saved file, Open for a link.
 int DropButtonCount(const DropSnapshot& d) {
     if (d.mode != DropMode::Received) return 0;
-    if (!d.path.empty()) return 2;
+    if (!d.path.empty()) return 3;
     if (!d.link.empty()) return 1;
     return 0;
 }
@@ -4001,6 +4085,11 @@ void IslandDropStopRing();
 void IslandDropRingTimedOut();
 constexpr UINT_PTR kRingTimerId = 0x4952;  // "IR": no answer to Ring my phone
 constexpr UINT_PTR kClipSyncTimerId = 0x4943;  // "IC": a pause after the last copy, then sync to the phone
+bool CopyFileToClipboard(HWND hwnd, const std::wstring& path, bool quiet);
+struct ClipPayload;
+void ApplyClipboardPayload(HWND hwnd, const ClipPayload& p);
+void DeleteClipPayload(ClipPayload* p);
+void WaitClipCopyThread();
 void IslandDropSyncClipboard(HWND hwnd);
 std::wstring HotkeyLabel(UINT modifiers, UINT vk);
 std::atomic<int> g_tabEdgeBump{0};            // +1 / -1: wheel or swipe pushed past the last / first tab
@@ -5489,6 +5578,7 @@ void LoadSettings() {
         next.phoneBattery = Wh_GetIntSetting(L"Modules.IslandDropPhoneBattery") != 0;
         next.islandDropClipboardSync = Wh_GetIntSetting(L"Modules.IslandDropClipboardSync") != 0;
         next.islandDropOpenLinks = Wh_GetIntSetting(L"Modules.IslandDropOpenLinks") != 0;
+        next.islandDropCopyImages = Wh_GetIntSetting(L"Modules.IslandDropCopyImages") != 0;
     }
 
     // ── Media auto-expand exclusions (#62) ───────────────────────────────────
@@ -18034,7 +18124,7 @@ class Renderer {
                             Clamp(d.progress, 0.0f, 1.0f), 2.0f);
         }
 
-        static const wchar_t* kTwo[] = {L"Open", L"Show"};
+        static const wchar_t* kThree[] = {L"Copy", L"Open", L"Show"};
         for (int i = 0; i < buttons; ++i) {
             const float left = rect.left + DropLayout::BtnLeft(w, buttons, i);
             const D2D1_RECT_F b = D2D1::RectF(left, cy - DropLayout::kBtnH * 0.5f, left + DropLayout::kBtnW,
@@ -18042,7 +18132,7 @@ class Renderer {
             ID2D1SolidColorBrush* fill = i == 0 ? AcquireBrush(WithAlpha(material_.accent, 0.24f))
                                                 : raisedStrongBrush_.Get();
             if (fill) target_->FillRoundedRectangle(D2D1::RoundedRect(b, 10.0f, 10.0f), fill);
-            const wchar_t* label = Loc(buttons == 1 ? L"Open" : kTwo[i]);
+            const wchar_t* label = Loc(buttons == 1 ? L"Open" : kThree[i]);
             if (boldTextFormat_) {
                 textBrush_->SetOpacity(0.96f);
                 target_->DrawTextW(label, static_cast<UINT32>(wcslen(label)), boldTextFormat_.Get(), b,
@@ -25857,7 +25947,7 @@ Activity ActivityForKind(IslandKind kind, const Settings& settings, const Shared
             activity.height = 42.0f;
             break;
         case IslandKind::Drop:
-            activity.width = DropLayout::kWidth;
+            activity.width = DropButtonCount(state.drop) == 3 ? DropLayout::kWidth3 : DropLayout::kWidth;
             activity.height = DropLayout::kHeight;
             break;
         case IslandKind::DropPair:
@@ -27339,7 +27429,17 @@ void ReceiveOne(const Settings& s, const PairKeys& keys, const InboxItem& item) 
 
     if (s.islandDropAddToTray) AddPathsToFileTray({finalPath});
     const size_t slash = finalPath.find_last_of(L'\\');
-    SetPill(DropMode::Received, finalPath.substr(slash + 1), L"from phone · " + sizeText, 8.0, 1.0f,
+    // A received image goes onto the clipboard too (the window thread owns the clipboard).
+    bool copying = false;
+    if (s.islandDropCopyImages && ClipCore::IsPastableImage(finalPath)) {
+        if (HWND hwnd = ::g_hwnd) {
+            auto* copy = new std::wstring(finalPath);
+            copying = PostMessageW(hwnd, WM_APP_COPY_FILE, 0, reinterpret_cast<LPARAM>(copy)) != 0;
+            if (!copying) delete copy;
+        }
+    }
+    SetPill(DropMode::Received, finalPath.substr(slash + 1),
+            L"from phone · " + sizeText + (copying ? L" · copied, paste anywhere" : L""), 8.0, 1.0f,
             finalPath, std::wstring(), IconForPath(finalPath));
 }
 
@@ -27943,6 +28043,248 @@ void IslandDropWake() {
     if (g_dropWakeEvent) SetEvent(g_dropWakeEvent);
 }
 
+// ── Copy a received file to the clipboard ──────────────────────────────────────
+// The image is decoded on a worker thread (a big image must never stall the island); the window thread only puts
+// the finished payload on the clipboard (WM_APP_CLIPBOARD_READY). Only the decoder for the file's own format runs
+// (by extension: PNG, JPEG, GIF, BMP, WebP), never one picked by sniffing the content, so a "photo.jpg" that is
+// really a camera RAW or HEIF file can't reach those codecs without a click.
+struct ClipPayload {
+    std::wstring path;
+    bool quiet = false;                  // auto-copy: no pill on success, and kept out of the cloud clipboard
+    std::vector<uint8_t> drop, dib, png;
+};
+
+std::mutex g_clipCopyMutex;
+std::deque<std::pair<std::wstring, bool>> g_clipCopyQueue;
+HANDLE g_clipCopyThread = nullptr;       // the worker, while one runs (StopThreads waits for it)
+bool g_clipCopyRunning = false;
+
+// A received image as top-down 32-bit BGRA, at most 8192 px on the long side (scaled down beyond that).
+// Refused: files over 50 MB, images declaring over 100 megapixels, and content that isn't the extension's format.
+bool DecodeImageFileBgra(const std::wstring& path, uint32_t* width, uint32_t* height, std::vector<uint8_t>* bgra) {
+    constexpr uint64_t kMaxFileBytes = 50ull * 1024 * 1024;
+    constexpr uint64_t kMaxPixels = 100ull * 1000 * 1000;
+    constexpr UINT kMaxDim = 8192;
+    static const GUID kWebp = {0xe094b0e2, 0x67f2, 0x45b3, {0xb0, 0xea, 0x11, 0x53, 0x37, 0xca, 0x7c, 0xf3}};
+    WIN32_FILE_ATTRIBUTE_DATA fa = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) ||
+        ((uint64_t(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow) > kMaxFileBytes) {
+        return false;
+    }
+    std::wstring ext = path.substr(path.find_last_of(L'.') + 1);
+    for (wchar_t& c : ext) c = towlower(c);
+    const GUID* format = ext == L"png"                                     ? &GUID_ContainerFormatPng
+                         : ext == L"jpg" || ext == L"jpeg" || ext == L"jfif" ? &GUID_ContainerFormatJpeg
+                         : ext == L"gif"                                   ? &GUID_ContainerFormatGif
+                         : ext == L"bmp"                                   ? &GUID_ContainerFormatBmp
+                         : ext == L"webp"                                  ? &kWebp
+                                                                           : nullptr;
+    if (!format) return false;
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->CreateStream(&stream)) || FAILED(stream->InitializeFromFilename(path.c_str(), GENERIC_READ)) ||
+        FAILED(factory->CreateDecoder(*format, nullptr, &decoder)) ||
+        FAILED(decoder->Initialize(stream.Get(), WICDecodeMetadataCacheOnDemand)) || FAILED(decoder->GetFrame(0, &frame))) {
+        return false;
+    }
+    UINT w = 0, h = 0;
+    if (FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0 || uint64_t(w) * h > kMaxPixels) return false;
+    ComPtr<IWICBitmapSource> source = frame;
+    if (w > kMaxDim || h > kMaxDim) {
+        const double scale = double(kMaxDim) / double(std::max(w, h));
+        const UINT sw = std::max<UINT>(1, UINT(w * scale)), sh = std::max<UINT>(1, UINT(h * scale));
+        ComPtr<IWICBitmapScaler> scaler;
+        if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
+            FAILED(scaler->Initialize(frame.Get(), sw, sh, WICBitmapInterpolationModeFant))) {
+            return false;
+        }
+        source = scaler;
+        w = sw;
+        h = sh;
+    }
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(factory->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(source.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                     WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+    bgra->assign(size_t(w) * h * 4, 0);  // bad_alloc is caught by the worker
+    if (FAILED(converter->CopyPixels(nullptr, w * 4, UINT(bgra->size()), bgra->data()))) return false;
+    *width = w;
+    *height = h;
+    return true;
+}
+
+// The same pixels as PNG bytes in memory (for apps that paste the "PNG" format, keeping transparency).
+bool EncodePngBytes(uint32_t width, uint32_t height, const std::vector<uint8_t>& bgra, std::vector<uint8_t>* png) {
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IStream> stream;
+    ComPtr<IWICBitmap> bitmap;
+    ComPtr<IWICBitmapEncoder> encoder;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
+        FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) ||
+        FAILED(factory->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppBGRA, width * 4, UINT(bgra.size()),
+                                               const_cast<BYTE*>(bgra.data()), &bitmap)) ||
+        FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) ||
+        FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) ||
+        FAILED(encoder->CreateNewFrame(&frame, nullptr)) || FAILED(frame->Initialize(nullptr)) ||
+        FAILED(frame->SetSize(width, height)) || FAILED(frame->SetPixelFormat(&format)) ||
+        !IsEqualGUID(format, GUID_WICPixelFormat32bppBGRA) || FAILED(frame->WriteSource(bitmap.Get(), nullptr)) ||
+        FAILED(frame->Commit()) || FAILED(encoder->Commit())) {
+        return false;
+    }
+    HGLOBAL mem = nullptr;
+    STATSTG stat = {};
+    if (FAILED(GetHGlobalFromStream(stream.Get(), &mem)) || FAILED(stream->Stat(&stat, STATFLAG_NONAME))) return false;
+    const size_t size = size_t(stat.cbSize.QuadPart);
+    const auto* bytes = static_cast<const uint8_t*>(GlobalLock(mem));
+    if (!bytes) return false;
+    bool ok = true;
+    try {
+        png->assign(bytes, bytes + size);
+    } catch (const std::bad_alloc&) {
+        ok = false;
+    }
+    GlobalUnlock(mem);
+    return ok;
+}
+
+// Worker thread: builds each queued payload, hands it to the window thread, and ends when the queue is empty.
+DWORD WINAPI ClipCopyThreadProc(void*) {
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    for (;;) {
+        std::pair<std::wstring, bool> job;
+        {
+            std::lock_guard lock(g_clipCopyMutex);
+            if (g_clipCopyQueue.empty() || (g_stopEvent && WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0)) {
+                g_clipCopyRunning = false;
+                break;
+            }
+            job = std::move(g_clipCopyQueue.front());
+            g_clipCopyQueue.pop_front();
+        }
+        auto* payload = new ClipPayload();
+        payload->path = job.first;
+        payload->quiet = job.second;
+        try {
+            payload->drop = ClipCore::DropFilesBlob({job.first});
+            if (ClipCore::IsPastableImage(job.first)) {
+                uint32_t w = 0, h = 0;
+                std::vector<uint8_t> bgra;
+                if (DecodeImageFileBgra(job.first, &w, &h, &bgra)) {
+                    payload->dib = ClipCore::DibFromBgra(w, h, bgra);
+                    if (!payload->dib.empty()) EncodePngBytes(w, h, bgra, &payload->png);
+                }
+            }
+        } catch (const std::bad_alloc&) {
+            payload->dib.clear();
+            payload->png.clear();  // the file itself can still be pasted
+        }
+        HWND hwnd = ::g_hwnd;
+        if (!hwnd || !PostMessageW(hwnd, WM_APP_CLIPBOARD_READY, 0, reinterpret_cast<LPARAM>(payload))) delete payload;
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
+    return 0;
+}
+
+// Any thread. Queues a received file for "Copy". quiet: the auto-copy of a received image.
+bool CopyFileToClipboard(HWND, const std::wstring& path, bool quiet) {
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        const size_t slash = path.find_last_of(L"\\/");
+        IslandDrop::SetPill(DropMode::Error, slash == std::wstring::npos ? path : path.substr(slash + 1),
+                            L"That file was moved or deleted", 5.0);
+        return false;
+    }
+    std::lock_guard lock(g_clipCopyMutex);
+    if (g_clipCopyQueue.size() >= 8) return false;  // a flood of images: the newest are dropped
+    g_clipCopyQueue.emplace_back(path, quiet);
+    if (!g_clipCopyRunning) {
+        if (g_clipCopyThread) {
+            WaitForSingleObject(g_clipCopyThread, INFINITE);  // it has left its loop: only returning remains
+            CloseHandle(g_clipCopyThread);
+            g_clipCopyThread = nullptr;
+        }
+        g_clipCopyThread = CreateThread(nullptr, 0, ClipCopyThreadProc, nullptr, 0, nullptr);
+        g_clipCopyRunning = g_clipCopyThread != nullptr;
+    }
+    return g_clipCopyRunning;
+}
+
+void DeleteClipPayload(ClipPayload* p) { delete p; }
+
+// Mod unload: let a running copy worker finish (it stops between files once g_stopEvent is set).
+void WaitClipCopyThread() {
+    HANDLE t = nullptr;
+    {
+        std::lock_guard lock(g_clipCopyMutex);
+        g_clipCopyQueue.clear();
+        t = g_clipCopyThread;
+        g_clipCopyThread = nullptr;
+    }
+    if (t) {
+        WaitForSingleObject(t, 10000);
+        CloseHandle(t);
+    }
+}
+
+// Window thread (WM_APP_CLIPBOARD_READY): puts a finished payload on the clipboard, as a file (CF_HDROP, for
+// Explorer, chats, mail) and, for images, also as a picture (CF_DIB and "PNG", for Paint, Word, chats).
+void ApplyClipboardPayload(HWND hwnd, const ClipPayload& p) {
+    const size_t slash = p.path.find_last_of(L"\\/");
+    const std::wstring name = slash == std::wstring::npos ? p.path : p.path.substr(slash + 1);
+    const auto global = [](const void* data, size_t size) -> HGLOBAL {
+        HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, size);
+        if (!mem) return nullptr;
+        if (void* dst = GlobalLock(mem)) {
+            memcpy(dst, data, size);
+            GlobalUnlock(mem);
+            return mem;
+        }
+        GlobalFree(mem);
+        return nullptr;
+    };
+    bool ok = false;
+    if (!p.drop.empty() && OpenClipboardRetry(hwnd)) {
+        g_ignoreClipboardUntil.store(NowSeconds() + 1.5);
+        if (EmptyClipboard()) {
+            static const UINT effectFormat = RegisterClipboardFormatW(L"Preferred DropEffect");
+            static const UINT pngFormat = RegisterClipboardFormatW(L"PNG");
+            static const UINT cloudFormat = RegisterClipboardFormatW(L"CanUploadToCloudClipboard");
+            const auto put = [&](UINT format, const void* data, size_t size) {
+                if (!format || !size) return false;
+                HGLOBAL mem = global(data, size);
+                if (mem && SetClipboardData(format, mem)) return true;
+                if (mem) GlobalFree(mem);
+                return false;
+            };
+            ok = put(CF_HDROP, p.drop.data(), p.drop.size());
+            const DWORD effect = DROPEFFECT_COPY;
+            put(effectFormat, &effect, sizeof(effect));
+            if (!p.dib.empty()) put(CF_DIB, p.dib.data(), p.dib.size());
+            if (!p.png.empty()) put(pngFormat, p.png.data(), p.png.size());
+            if (p.quiet) {
+                // Copied without a click: never uploaded to the Windows cloud clipboard (other devices).
+                const DWORD no = 0;
+                put(cloudFormat, &no, sizeof(no));
+            }
+            // This change is ours: the clipboard pill and the sync to the phone leave it alone.
+            g_ownClipboardSeq.store(GetClipboardSequenceNumber());
+        }
+        CloseClipboard();
+    }
+    if (!ok) {
+        IslandDrop::SetPill(DropMode::Error, name, L"Couldn't copy it · the clipboard is busy, try again", 5.0);
+    } else if (!p.quiet) {
+        IslandDrop::SetPill(DropMode::Info, name, p.dib.empty() ? L"Copied · paste it in a folder, chat or mail"
+                                                                : L"Copied · paste anywhere", 4.0);
+    }
+}
+
 // Encodes 32-bit BGRA pixels as a PNG file with WIC. Window thread (COM is initialised there).
 bool WritePngFile(const BitmapPixels& px, const std::wstring& path) {
     if (px.width == 0 || px.height == 0 || px.width > 16384 || px.height > 16384 ||
@@ -28517,6 +28859,21 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ApplyHideShowHotkey();
             return 0;
 
+        case WM_APP_CLIPBOARD_READY: {
+            auto* payload = reinterpret_cast<ClipPayload*>(lParam);
+            if (payload) {
+                ApplyClipboardPayload(hwnd, *payload);
+                DeleteClipPayload(payload);
+            }
+            return 0;
+        }
+
+        case WM_APP_COPY_FILE: {
+            std::unique_ptr<std::wstring> path(reinterpret_cast<std::wstring*>(lParam));
+            if (path) CopyFileToClipboard(hwnd, *path, true);
+            return 0;
+        }
+
         case WM_APP_OPEN_LINK: {
             std::unique_ptr<std::wstring> url(reinterpret_cast<std::wstring*>(lParam));
             if (url && IslandDrop::IsSafeAutoOpenLink(*url)) {
@@ -29061,9 +29418,12 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     }
                     const int count = DropButtonCount(drop);
                     const int button = DropButtonAt(xPos, yPos, count);
-                    if (count == 2 && button == 0) {
+                    if (count == 3 && button == 0) {
+                        CopyFileToClipboard(hwnd, drop.path, false);  // a "Copied" pill replaces this one when done
+                        return 0;
+                    } else if (count == 3 && button == 1) {
                         ShellExecuteW(nullptr, L"open", drop.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                    } else if (count == 2 && button == 1) {
+                    } else if (count == 3 && button == 2) {
                         if (PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(drop.path.c_str())) {
                             SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
                             ILFree(pidl);
@@ -30573,6 +30933,7 @@ void StopThreads() {
         SetEvent(g_stopEvent);
     }
     IslandDrop::Shutdown();  // unblocks the WebSocket receive and any transfer in flight
+    WaitClipCopyThread();    // a received image being prepared for the clipboard
     GalaxyBuds::CloseSocket();  // cuts a blocking Bluetooth connect / receive short
 
     HANDLE handles[] = {g_renderThread, g_mediaThread, g_audioThread, g_weatherThread, g_lyricsThread, g_notificationThread, g_keyboardThread, g_mouseThread, g_bluetoothThread, g_dropTransferThread, g_dropSocketThread, GalaxyBuds::g_thread};

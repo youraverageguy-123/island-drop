@@ -23,6 +23,9 @@ both devices are online; for huge files on the same home Wi-Fi, LocalSend is fas
 - **Clipboard to phone:** a **To phone** button on the clipboard pill sends what you just copied, screenshots
   (Win+Shift+S) included. Optional automatic sync puts text you copy on the phone's clipboard (off by default;
   never text a password manager marks private). Optionally, links shared from the phone open straight away.
+- **Copy what arrives:** a file from the phone gets **Copy · Open · Show** on its pill. Copy puts it on the
+  clipboard as a file (paste into Explorer, chats, mail) and, for images, as a picture (paste into Paint, Word,
+  chats). Received photos and screenshots are copied automatically (setting *Island Drop copies received images*).
 
 ## Setup
 1. **Relay** — follow [`relay/README.md`](relay/README.md) (`npm install`, `wrangler login`, `wrangler deploy`).
