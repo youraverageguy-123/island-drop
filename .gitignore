@@ -4,3 +4,6 @@ node_modules/
 *.log
 local.properties
 upstream-prs.md
+# Signing keys never go in the repo
+*.keystore
+*.jks

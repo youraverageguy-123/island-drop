@@ -71,6 +71,9 @@ int main() {
         Check(r.left == 100 && r.right == 100 && r.caseLevel == 98, "left 100%, right 100%, case 98%");
         Check(r.placementLeft == 3 && r.placementRight == 3 && InCase(r.placementLeft), "both buds in the case");
         Check(r.eq == 3 && r.touchEnabled == 1 && r.noise == 0, "EQ preset 3, touch enabled, noise off");
+        Check(r.touchBits == 0xff, "byte 10 kept whole: touch on, every gesture on");
+        Check(TouchLockPayload(uint8_t(r.touchBits), false) == Hex("00 01 01 01 01 01 01"),
+              "locking keeps every gesture and only clears 'touch on'");
         Check(!Apply(got[0].id, got[0].payload.data(), got[0].payload.size(), &r), "the same status again changes nothing");
     }
     {
@@ -157,6 +160,9 @@ int main() {
         Check(Frame(kEqData, {}) == Hex("fd 03 00 69 8f fd dd"), "the EQ request matches what the buds answered");
         const std::array<int8_t, kEqBands> gains{-10, -3, 0, 2, 4, 6, 8, 10, 12};
         Check(CustomEqPayload(gains) == Hex("09 f6 fd 00 02 04 06 08 0a 0a"), "custom EQ payload: count, signed gains, clamped to 10");
+        // 1000 1011: touch on, tap on, double off, triple on, hold on, call gestures off.
+        Check(TouchLockPayload(0x8b, true) == Hex("01 01 00 01 01 00 00"), "touch lock payload follows the byte-10 bit order");
+        Check(TouchLockPayload(0x0b, true)[0] == 1 && TouchLockPayload(0xff, false)[0] == 0, "only the first byte is the lock");
     }
     {
         // Garbage only: the buffer never grows without bound.

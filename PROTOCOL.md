@@ -139,6 +139,11 @@ in the last 5 minutes (kept in memory only).
 | `ring-stop` | pc → phone | — | stop ringing |
 | `ring-state` | phone → pc | `ringing` (bool) | the phone started or stopped ringing |
 | `received` | pc → phone | `id` (the message's relay id) | the PC saved a message the phone sent (the phone's list shows "Delivered"). If the phone missed it, a sent message that is gone from `/inbox?for=pc` counts as delivered too |
+| `clipboard` | pc → phone | `text`, `p` | automatic clipboard sync (off by default on the PC and on the phone): put `text` on the phone's clipboard. `p` is filler (`x` repeated) so that the JSON-escaped `text` plus `p` is always 1,900 bytes: every clipboard signal has the same length. Text longer than that once escaped is not synced (the user sends it as a `text` message with Ctrl+Alt+P). The PC never sends text a password manager marked private, and at most 20 a minute. The phone applies only a `t` newer than the last one it applied (kept across restarts), at most one every 2 s |
+
+The PC never sends a signal whose `data` would be over 2,800 characters (the relay would drop it); the phone's
+signals are far smaller. Receivers ignore kinds and fields they don't know. The relay still sees *when* a signal
+is sent and which way, so it can tell that something was copied on the PC, never what.
 
 ## Limits and retention
 - `BUFFER_BYTES` (default 1 GiB): unacknowledged bytes the relay holds per pair. Uploads wait (429) when full.

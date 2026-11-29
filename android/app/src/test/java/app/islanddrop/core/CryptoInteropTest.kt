@@ -104,6 +104,18 @@ class CryptoInteropTest {
         assertEquals(false, back["charging"])
         assertEquals("Galaxy S25 Ultra ✓", back["name"])
         assertEquals(1.0, back["v"])
+
+        // Clipboard sync (PC -> phone): the largest text the PC syncs (1,500 UTF-8 bytes) fits one signal
+        // under the relay's 2,800-character limit and arrives intact.
+        val text = "Grüße · ".repeat(150).toByteArray(Charsets.UTF_8).copyOf(1497).toString(Charsets.UTF_8).trimEnd('�') + "end"
+        assertTrue(text.toByteArray(Charsets.UTF_8).size <= 1500)
+        // (Encrypted here in the PC's format, read back by crypto.js: only base64url crosses the command line.)
+        val clip = IslandCrypto.encryptSignal(keys.encKey, "clipboard", mapOf("text" to text), "phone")
+        assertTrue("clipboard signal is ${clip.length} chars", clip.length <= 2800)
+        val c = Node.run("signal-dec", secret, clip, "phone")
+        assertEquals("clipboard", c["kind"])
+        assertEquals(text, c["text"])
+        assertEquals(text, IslandCrypto.decryptSignal(keys.encKey, clip, "phone").body["text"])
     }
 
     @Test fun signalsRejectHostileInput() {

@@ -9,6 +9,8 @@
 //   powershell -File mod\test\buds-probe.ps1 -Seconds 60
 //   powershell -File mod\test\buds-probe.ps1 -Noise 1        also switch noise control (0 off, 1 ANC, 2 ambient)
 //   powershell -File mod\test\buds-probe.ps1 -Name "Buds3"   pick a device by name
+//   powershell -File mod\test\buds-probe.ps1 -Raw "132:01","132:00"
+//                         send raw messages (id:hex payload), 3 s apart, and print which status bytes change
 //
 // The buds must be connected to THIS PC (not only to the phone), and Galaxy Buds Client must be closed:
 // only one app can hold the connection.
@@ -166,6 +168,24 @@ bool FindBuds(const std::wstring& want, BLUETOOTH_DEVICE_INFO* out) {
     return best >= 0;
 }
 
+// "132:01" or "144:80 0f 01" -> id and payload. Returns false on anything malformed.
+bool ParseRaw(const std::wstring& text, uint8_t* id, std::vector<uint8_t>* payload) {
+    const size_t colon = text.find(L':');
+    if (colon == std::wstring::npos || colon == 0) return false;
+    const int v = _wtoi(text.substr(0, colon).c_str());
+    if (v <= 0 || v > 255) return false;
+    *id = uint8_t(v);
+    payload->clear();
+    std::wstring hex;
+    for (size_t i = colon + 1; i < text.size(); ++i) {
+        if (iswxdigit(text[i])) hex += text[i];
+        else if (text[i] != L' ' && text[i] != L',') return false;
+    }
+    if (hex.size() % 2 || hex.size() > 64) return false;
+    for (size_t i = 0; i < hex.size(); i += 2) payload->push_back(uint8_t(wcstoul(hex.substr(i, 2).c_str(), nullptr, 16)));
+    return true;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -173,8 +193,24 @@ int wmain(int argc, wchar_t** argv) {
     int noise = -1;
     std::wstring name = L"buds";
     bool eqTable = false;
+    struct RawCommand {
+        uint8_t id;
+        std::vector<uint8_t> payload;
+    };
+    std::vector<RawCommand> raw;
     for (int i = 1; i < argc; ++i) {
         if (wcscmp(argv[i], L"--eq-table") == 0) eqTable = true;
+    }
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (wcscmp(argv[i], L"--raw") == 0) {
+            RawCommand c{};
+            if (!ParseRaw(argv[i + 1], &c.id, &c.payload)) {
+                wprintf(L"bad --raw value \"%ls\" (use id:hex, e.g. 132:01)\n", argv[i + 1]);
+                return 1;
+            }
+            raw.push_back(c);
+            ++i;
+        }
     }
     for (int i = 1; i + 1 < argc; ++i) {
         if (wcscmp(argv[i], L"--seconds") == 0) seconds = _wtoi(argv[++i]);
@@ -231,7 +267,10 @@ int wmain(int argc, wchar_t** argv) {
 
     // A command goes out only after the buds' greeting (their first extended status), and after introducing
     // ourselves the way the phone app does ("manager info"), since buds may ignore commands before that.
-    bool commandPending = (noise >= 0 && noise <= 2) || eqTable;
+    bool commandPending = (noise >= 0 && noise <= 2) || eqTable || !raw.empty();
+    size_t rawNext = 0;
+    ULONGLONG rawDue = 0;
+    std::vector<uint8_t> lastExtended;
     bool commandSent = false;
     int noiseAfterSend = -1;
     const auto sendFrame = [&](const std::vector<uint8_t>& f, const char* what) {
@@ -246,6 +285,13 @@ int wmain(int argc, wchar_t** argv) {
     const ULONGLONG end = GetTickCount64() + ULONGLONG(seconds) * 1000;
     printf("listening for %d s (put the buds in / out of the case, change noise control on the buds)...\n\n", seconds);
     while (GetTickCount64() < end) {
+        if (rawDue && rawNext < raw.size() && GetTickCount64() >= rawDue) {
+            char what[64];
+            snprintf(what, sizeof(what), "raw message %u (%zu of %zu)", raw[rawNext].id, rawNext + 1, raw.size());
+            sendFrame(Frame(raw[rawNext].id, raw[rawNext].payload), what);
+            ++rawNext;
+            rawDue = rawNext < raw.size() ? GetTickCount64() + 3000 : 0;
+        }
         uint8_t tmp[1024];
         const int got = recv(s, reinterpret_cast<char*>(tmp), sizeof(tmp), 0);
         if (got == 0) {
@@ -278,6 +324,21 @@ int wmain(int argc, wchar_t** argv) {
             printf("msg %3u, %2zu bytes%s: %s\n", id, n, ok ? "" : " (BAD CRC)", Hex(payload, n).c_str());
             if (ok) {
                 Describe(id, payload, n);
+                if (id == 97) {
+                    if (!lastExtended.empty()) {
+                        std::string diff;
+                        for (size_t k = 0; k < n || k < lastExtended.size(); ++k) {
+                            const int was = k < lastExtended.size() ? lastExtended[k] : -1;
+                            const int now = k < n ? payload[k] : -1;
+                            if (was == now) continue;
+                            char b[40];
+                            snprintf(b, sizeof(b), "  [%zu] %02x -> %02x", k, was & 0xFF, now & 0xFF);
+                            diff += b;
+                        }
+                        printf("  CHANGED since the last extended status:%s\n", diff.empty() ? " nothing" : diff.c_str());
+                    }
+                    lastExtended.assign(payload, payload + n);
+                }
                 if (id == 96 || id == 97) ++battery;
                 if (commandSent && id == 119 && n >= 1) noiseAfterSend = payload[0];
                 if (commandSent && id == 97 && n > 12) noiseAfterSend = payload[12];
@@ -295,6 +356,7 @@ int wmain(int argc, wchar_t** argv) {
                     commandSent = true;
                 }
                 if (eqTable) sendFrame(Frame(105, {}), "read the EQ table (request only, changes nothing)");
+                if (!raw.empty()) rawDue = GetTickCount64() + 1500;
             }
         }
     }

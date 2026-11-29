@@ -28,6 +28,18 @@ try {
   New-Item -ItemType Directory -Force (Split-Path $log) | Out-Null
   & cmd /c "`"$gradle`" $($Tasks -join ' ') > `"$log`" 2>&1"
   $code = $LASTEXITCODE
+  # The signing scripts need apksigner and zipalign. Kept next to the build so they work from any shell on this
+  # PC, also one that doesn't see the SDK folder (sign-release.ps1 runs in the user's own terminal).
+  $bt = Get-ChildItem (Join-Path $env:ANDROID_HOME "build-tools") -Directory -ErrorAction SilentlyContinue |
+    Sort-Object { [version]($_.Name -replace '[^0-9.].*$', '') } | Select-Object -Last 1
+  if ($bt -and (Test-Path (Join-Path $bt.FullName "lib\apksigner.jar"))) {
+    $tools = Join-Path $project "build\signing-tools"
+    New-Item -ItemType Directory -Force $tools | Out-Null
+    foreach ($f in "lib\apksigner.jar", "zipalign.exe", "libwinpthread-1.dll") {
+      $src = Join-Path $bt.FullName $f
+      if (Test-Path $src) { Copy-Item $src $tools -Force }
+    }
+  }
   Get-Content $log | Where-Object { $_ -notmatch "Picked up JAVA_TOOL_OPTIONS" }
   exit $code
 } finally {

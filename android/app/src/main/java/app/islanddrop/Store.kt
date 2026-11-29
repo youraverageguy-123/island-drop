@@ -71,6 +71,41 @@ class Prefs(context: Context) {
         get() = p.getBoolean("popupOnHome", true)
         set(v) = p.edit().putBoolean("popupOnHome", v).apply()
 
+    /**
+     * Put text the PC sends with automatic clipboard sync on this phone's clipboard. Off until the user turns it on
+     * here too: the PC's own switch alone can't be the opt-in (whatever controls the PC controls that switch).
+     */
+    var clipboardSync: Boolean
+        get() = p.getBoolean("clipboardSync", false)
+        set(v) = p.edit().putBoolean("clipboardSync", v).apply()
+
+    /** The PC clock time ("t") of the newest synced clipboard text applied: an older or replayed one is ignored. */
+    var lastClipboardT: Long
+        get() = p.getLong("lastClipboardT", 0L)
+        set(v) = p.edit().putLong("lastClipboardT", v).apply()
+
+    /** Open a link from the PC in the browser straight away (needs "Display over other apps" in the background). */
+    var openLinks: Boolean
+        get() = p.getBoolean("openLinks", false)
+        set(v) = p.edit().putBoolean("openLinks", v).apply()
+
+    /** Look for a newer Island on GitHub once a day. */
+    var autoUpdate: Boolean
+        get() = p.getBoolean("autoUpdate", true)
+        set(v) = p.edit().putBoolean("autoUpdate", v).apply()
+
+    var lastUpdateCheck: Long
+        get() = p.getLong("lastUpdateCheck", 0L)
+        set(v) = p.edit().putLong("lastUpdateCheck", v).apply()
+
+    /** At most one automatic look at GitHub a day (a clock set back counts as due). */
+    fun updateCheckDue(): Boolean = System.currentTimeMillis() - lastUpdateCheck !in 0 until 24 * 3600_000L
+
+    /** The version the "update available" notification was last shown for (shown once per version). */
+    var notifiedVersion: String?
+        get() = p.getString("notifiedVersion", null)
+        set(v) = p.edit().putString("notifiedVersion", v).apply()
+
     /** A folder picked with the system picker (SAF tree URI); null = Downloads/Island. */
     var saveTree: Uri?
         get() = p.getString("saveTree", null)?.let(Uri::parse)

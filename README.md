@@ -16,10 +16,13 @@ both devices are online; for huge files on the same home Wi-Fi, LocalSend is fas
 ## Also in this fork
 - **Mic mute:** Ctrl+Alt+M mutes every microphone at once, with a red mic-off icon while an app uses it muted.
 - **Phone status:** the phone's battery on the island, and **Ring my phone** (alarm volume, even on silent).
-- **Bluetooth devices tab:** every connected device with its battery, any brand.
+- **Bluetooth devices tab:** every connected device with its battery, any brand, and a low-battery pill at 20% and 10%.
 - **Samsung Galaxy Buds:** battery for each bud and the case, ANC / Ambient / Off, Find, and a 9-band
-  equalizer with Samsung's preset curves read from the buds and draggable custom curves. `mod/test/buds-probe.ps1`
-  is a standalone check that the PC can talk to a pair of Buds.
+  equalizer with Samsung's preset curves read from the buds and draggable custom curves. The connect pill shows
+  each bud and the case. `mod/test/buds-probe.ps1` is a standalone check that the PC can talk to a pair of Buds.
+- **Clipboard to phone:** a **To phone** button on the clipboard pill sends what you just copied, screenshots
+  (Win+Shift+S) included. Optional automatic sync puts text you copy on the phone's clipboard (off by default;
+  never text a password manager marks private). Optionally, links shared from the phone open straight away.
 
 ## Setup
 1. **Relay** — follow [`relay/README.md`](relay/README.md) (`npm install`, `wrangler login`, `wrangler deploy`).

@@ -98,6 +98,9 @@
                 </LinearLayout>
                 <Switch android:id="@+id/auto_accept" style="@style/Toggle" android:text="Receive automatically (you can still Pause or Decline)" />
                 <Switch android:id="@+id/popup_home" style="@style/Toggle" android:text="Small card on the home screen (a notification everywhere else)" />
+                <Switch android:id="@+id/clipboard_sync" style="@style/Toggle" android:text="Copy from my PC automatically (turn on clipboard sync in the PC mod too)" />
+                <Switch android:id="@+id/open_links" style="@style/Toggle" android:text="Open links from my PC straight away" />
+                <TextView android:id="@+id/open_links_note" style="@style/Sub" android:text="Needs “Display over other apps” below while Island is in the background. Without it you get the notification with Open." />
             </LinearLayout>
 
             <LinearLayout style="@style/Card">
@@ -124,6 +127,14 @@
                 <TextView style="@style/H2" android:text="Pairing" />
                 <TextView android:id="@+id/relay" style="@style/Sub" />
                 <Button android:id="@+id/unpair" style="@style/Plain" android:text="Unpair" android:textColor="@color/bad" />
+            </LinearLayout>
+
+            <LinearLayout style="@style/Card">
+                <TextView style="@style/H2" android:text="About" />
+                <TextView android:id="@+id/version" style="@style/Item" />
+                <TextView android:id="@+id/update_state" style="@style/Sub" />
+                <Button android:id="@+id/update" style="@style/Plain" android:text="Check for updates" />
+                <Switch android:id="@+id/auto_update" style="@style/Toggle" android:text="Check for updates once a day (asks github.com)" />
             </LinearLayout>
         </LinearLayout>
 

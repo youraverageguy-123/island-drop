@@ -403,6 +403,15 @@ async function main() {
     const ring = await phone.next((m) => m.includes('"signal"'));
     check(ring && (await decryptSignal(keys.encKey, JSON.parse(ring).data, "phone")).kind === "ring", "a pc signal reaches the phone");
 
+    // Clipboard sync's largest signal (1,500 bytes of text) is forwarded; one past the 2,800-character limit is not.
+    const clipSig = await encryptSignal(keys.encKey, "clipboard", { text: "é".repeat(750) }, "phone");
+    pc.ws.send(JSON.stringify({ type: "signal", to: "phone", data: clipSig }));
+    const clip = await phone.next((m) => m.includes('"signal"'));
+    check(clipSig.length <= 2800 && clip && (await decryptSignal(keys.encKey, JSON.parse(clip).data, "phone")).text === "é".repeat(750),
+      `a 1,500-byte clipboard signal (${clipSig.length} characters) reaches the phone`);
+    pc.ws.send(JSON.stringify({ type: "signal", to: "phone", data: "A".repeat(2801) }));
+    check((await phone.next((m) => m.includes('"signal"'), 800)) === null, "a 2,801-character signal is dropped");
+
     pc.ws.send(JSON.stringify({ type: "signal", to: "pc", data: status }));
     check((await pc.next((m) => m.includes('"type":"signal"'), 800)) === null, "a signal is never echoed back to the sender's role");
     pc.ws.send(JSON.stringify({ type: "signal", to: "phone", data: "too-short" }));

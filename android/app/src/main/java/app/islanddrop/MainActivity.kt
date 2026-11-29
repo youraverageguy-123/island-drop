@@ -32,6 +32,7 @@ import android.widget.TextView
 import android.widget.Toast
 import app.islanddrop.core.IslandCrypto
 import app.islanddrop.core.Relay
+import app.islanddrop.core.Updates
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
@@ -46,6 +47,8 @@ class MainActivity : Activity() {
     private val reqFiles = 12
     private val reqNotify = 13
     private var historyExpanded = false
+    private var available: Updates.Release? = null
+    private val updating get() = Updater.busy.get()
     private val thumbs = LruCache<String, Bitmap>(40)
     private val noThumb = HashSet<String>()
 
@@ -79,6 +82,10 @@ class MainActivity : Activity() {
         }
         findViewById<Switch>(R.id.auto_accept).setOnCheckedChangeListener { _, on -> prefs.autoAccept = on }
         findViewById<Switch>(R.id.popup_home).setOnCheckedChangeListener { _, on -> prefs.popupOnHome = on }
+        findViewById<Switch>(R.id.clipboard_sync).setOnCheckedChangeListener { _, on -> prefs.clipboardSync = on }
+        findViewById<Switch>(R.id.open_links).setOnCheckedChangeListener { _, on -> prefs.openLinks = on; refresh() }
+        findViewById<Switch>(R.id.auto_update).setOnCheckedChangeListener { _, on -> prefs.autoUpdate = on }
+        findViewById<Button>(R.id.update).setOnClickListener { available?.let(::installUpdate) ?: checkForUpdate(quiet = false) }
         findViewById<Button>(R.id.perm_notify).setOnClickListener {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) openAppNotificationSettings()
             else requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), reqNotify)
@@ -109,7 +116,8 @@ class MainActivity : Activity() {
         // Tapjacking: sensitive buttons ignore taps that pass through another app's overlay.
         for (id in intArrayOf(R.id.scan, R.id.paste, R.id.pair, R.id.send_files, R.id.folder, R.id.folder_reset,
                 R.id.auto_accept, R.id.popup_home, R.id.perm_notify, R.id.perm_battery, R.id.perm_overlay, R.id.perm_usage,
-                R.id.unpair, R.id.history_clear, R.id.history_more, R.id.send_clip)) {
+                R.id.unpair, R.id.history_clear, R.id.history_more, R.id.send_clip, R.id.clipboard_sync, R.id.open_links,
+                R.id.auto_update, R.id.update)) {
             findViewById<View>(id).filterTouchesWhenObscured = true
         }
 
@@ -117,6 +125,56 @@ class MainActivity : Activity() {
         // paired silently, the user always confirms.
         intent?.data?.toString()?.let { if (IslandCrypto.parsePairLink(it) != null) pairWith(it, fromOtherApp = true) }
         if (pairs.load() != null) IslandService.start(this)
+        findViewById<TextView>(R.id.version).text = "Island ${Updater.installedVersion(this)}"
+        if (prefs.autoUpdate && prefs.updateCheckDue()) checkForUpdate(quiet = true)
+    }
+
+    // ── updates from GitHub releases ─────────────────────────────────────────
+    private fun updateState(text: String, button: String? = null) {
+        findViewById<TextView>(R.id.update_state).text = text
+        findViewById<Button>(R.id.update).apply {
+            this.text = button ?: "Check for updates"
+            isEnabled = !updating
+        }
+    }
+
+    private fun checkForUpdate(quiet: Boolean) {
+        if (updating) return
+        if (!quiet) updateState("Checking…")
+        io.execute {
+            val result = runCatching { Updater(this).check() }
+            runOnUiThread {
+                if (isFinishing) return@runOnUiThread
+                prefs.lastUpdateCheck = System.currentTimeMillis()
+                result.onSuccess { release ->
+                    available = release
+                    when {
+                        release != null -> updateState("Version ${release.version} is available.", "Update to ${release.version}")
+                        !quiet -> updateState("You have the latest version.")
+                    }
+                }.onFailure { if (!quiet) updateState("Couldn't check: ${it.message ?: "no connection"}") }
+            }
+        }
+    }
+
+    private fun installUpdate(release: Updates.Release) {
+        if (updating) return
+        updateState("Downloading ${release.version}…")
+        findViewById<Button>(R.id.update).isEnabled = false
+        io.execute {
+            val result = runCatching {
+                Updater(this).download(release) { f ->
+                    runOnUiThread { if (!isFinishing) updateState("Downloading ${release.version}… ${(f * 100).toInt()}%") }
+                }
+            }
+            runOnUiThread {
+                if (isFinishing) return@runOnUiThread
+                result.onSuccess { file ->
+                    updateState("Checked. Android will ask you to confirm the update.", "Update to ${release.version}")
+                    runCatching { startActivity(Updater(this).installIntent(file)) }
+                }.onFailure { updateState("Update failed: ${it.message ?: "no connection"}", "Try again") }
+            }
+        }
     }
 
     override fun onResume() {
@@ -141,6 +199,11 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.folder_reset).visibility = if (prefs.saveTree != null) View.VISIBLE else View.GONE
         findViewById<Switch>(R.id.auto_accept).isChecked = prefs.autoAccept
         findViewById<Switch>(R.id.popup_home).isChecked = prefs.popupOnHome
+        findViewById<Switch>(R.id.clipboard_sync).isChecked = prefs.clipboardSync
+        findViewById<Switch>(R.id.open_links).isChecked = prefs.openLinks
+        findViewById<Switch>(R.id.auto_update).isChecked = prefs.autoUpdate
+        findViewById<View>(R.id.open_links_note).visibility =
+            if (prefs.openLinks && !Settings.canDrawOverlays(this)) View.VISIBLE else View.GONE
 
         val notifyOk = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED &&
             Notices.nm(this).areNotificationsEnabled()

@@ -11,15 +11,16 @@ android {
         applicationId = "app.islanddrop"
         minSdk = 29          // MediaStore Downloads, scoped storage
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1.0"
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Signed with the debug key so it can be sideloaded without a keystore; see android/README.md.
-            signingConfig = signingConfigs.getByName("debug")
+            // Left unsigned here: tools/sign-release.ps1 signs it with Island's release key and the rotation proof
+            // from the old debug key (Gradle can't sign with a key-rotation lineage). See android/README.md.
+            signingConfig = null
         }
     }
 

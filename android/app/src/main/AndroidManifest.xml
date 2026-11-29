@@ -114,6 +114,13 @@
                 android:value="Keeps a connection to the user's own relay so files sent from their PC arrive while the app is closed" />
         </service>
 
+        <!-- Only the downloaded update, read-only, to the installer through a one-time grant. -->
+        <provider
+            android:name=".UpdateFileProvider"
+            android:authorities="app.islanddrop.updates"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <receiver
             android:name=".BootReceiver"
             android:exported="false">

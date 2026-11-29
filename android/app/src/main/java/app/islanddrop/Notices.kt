@@ -15,6 +15,8 @@ object Notices {
     const val CH_RING = "ring"               // "Your PC is ringing this phone" (the sound is played separately)
     const val ID_CONNECTION = 1
     const val ID_RING = 2
+    const val ID_UPDATE = 3
+    const val ID_CLIPBOARD = 4
 
     fun setup(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java)
@@ -37,6 +39,15 @@ object Notices {
             enableVibration(false)
         })
     }
+
+    fun update(context: Context, version: String): Notification =
+        Notification.Builder(context, CH_ACTIVITY)
+            .setSmallIcon(R.drawable.ic_stat_island)
+            .setContentTitle("Island $version is available")
+            .setContentText("Tap to update (About › Update)")
+            .setContentIntent(openApp(context))
+            .setAutoCancel(true)
+            .build()
 
     fun openApp(context: Context): PendingIntent = PendingIntent.getActivity(context, 0,
         Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),

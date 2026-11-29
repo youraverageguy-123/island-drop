@@ -1,6 +1,6 @@
 # Builds and runs the Galaxy Buds probe (see buds-probe.cpp). Read-only unless -Noise is given.
-#   powershell -File mod\test\buds-probe.ps1 [-Seconds 30] [-Noise 0|1|2] [-Name Buds]
-param([int]$Seconds = 30, [int]$Noise = -1, [string]$Name = "Buds", [switch]$EqTable)
+#   powershell -File mod\test\buds-probe.ps1 [-Seconds 30] [-Noise 0|1|2] [-Name Buds] [-Raw "132:01","132:00"]
+param([int]$Seconds = 30, [int]$Noise = -1, [string]$Name = "Buds", [switch]$EqTable, [string[]]$Raw = @())
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $cc = "C:\Program Files\Windhawk\Compiler\bin\clang++.exe"
@@ -12,4 +12,5 @@ if ($LASTEXITCODE -ne 0) { throw "build failed" }
 $runArgs = @("--seconds", $Seconds, "--name", $Name)
 if ($Noise -ge 0) { $runArgs += @("--noise", $Noise) }
 if ($EqTable) { $runArgs += "--eq-table" }
+foreach ($r in $Raw) { $runArgs += @("--raw", $r) }
 & $exe @runArgs

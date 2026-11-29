@@ -1,0 +1,95 @@
+package app.islanddrop.core
+
+import java.io.InputStream
+import java.security.MessageDigest
+
+/**
+ * Self-update from the project's GitHub releases. Plain Kotlin so it runs in JVM unit tests.
+ *
+ * Trust: the release JSON comes from api.github.com over HTTPS, but it is still parsed as untrusted input.
+ * An update is offered only for a newer plain version with an `Island.apk` asset at the expected download
+ * URL and a SHA-256 digest; the downloaded file must match that size and digest before it is handed to
+ * Android's installer, which in turn refuses an APK not signed with the installed app's key.
+ */
+object Updates {
+    const val REPO = "youraverageguy-123/island-drop"
+    const val API = "https://api.github.com/repos/$REPO/releases/latest"
+    const val DOWNLOAD_PREFIX = "https://github.com/$REPO/releases/download/"
+    const val ASSET = "Island.apk"
+    const val MAX_APK_BYTES = 100L * 1024 * 1024
+    const val MAX_JSON_BYTES = 512 * 1024
+
+    data class Release(val version: String, val url: String, val size: Long, val sha256: String, val notes: String)
+
+    /** "v1.1.0" or "1.1" → [1, 1, 0] / [1, 1]; null for anything else (pre-release tags such as 1.2-beta too). */
+    fun parseVersion(v: String): List<Int>? {
+        val t = v.trim().removePrefix("v").removePrefix("V")
+        if (t.isEmpty() || t.length > 24) return null
+        val parts = t.split('.')
+        if (parts.size > 4) return null
+        return parts.map { p ->
+            if (p.isEmpty() || p.length > 6 || !p.all { it in '0'..'9' }) return null
+            p.toInt()
+        }
+    }
+
+    /** True only if `candidate` is a strictly higher version than `installed` (never a downgrade). */
+    fun isNewer(candidate: String, installed: String): Boolean {
+        val a = parseVersion(candidate) ?: return false
+        val b = parseVersion(installed) ?: return false
+        for (i in 0 until maxOf(a.size, b.size)) {
+            val x = a.getOrElse(i) { 0 }
+            val y = b.getOrElse(i) { 0 }
+            if (x != y) return x > y
+        }
+        return false
+    }
+
+    /** The release in a `/releases/latest` response, or null if it isn't one this app can install. */
+    fun parseRelease(json: String): Release? {
+        if (json.length > MAX_JSON_BYTES) return null
+        val m = runCatching { MiniJson.parse(json) as? Map<*, *> }.getOrNull() ?: return null
+        if (m["draft"] == true || m["prerelease"] == true) return null
+        val tag = m["tag_name"] as? String ?: return null
+        val version = parseVersion(tag) ?: return null
+        val assets = m["assets"] as? List<*> ?: return null
+        val apk = assets.mapNotNull { it as? Map<*, *> }.singleOrNull { it["name"] == ASSET } ?: return null
+        // The URL is rebuilt from the checked tag rather than trusted: only GitHub's own download address.
+        val url = apk["browser_download_url"] as? String ?: return null
+        if (url != "$DOWNLOAD_PREFIX$tag/$ASSET") return null
+        val size = (apk["size"] as? Double)?.takeIf { it == Math.floor(it) }?.toLong() ?: return null
+        if (size <= 0 || size > MAX_APK_BYTES) return null
+        val digest = (apk["digest"] as? String) ?: return null
+        if (!digest.startsWith("sha256:")) return null
+        val hex = digest.removePrefix("sha256:").lowercase()
+        if (hex.length != 64 || !hex.all { it in '0'..'9' || it in 'a'..'f' }) return null
+        val notes = (m["body"] as? String)?.take(2000) ?: ""
+        return Release(version.joinToString("."), url, size, hex, notes)
+    }
+
+    /**
+     * Copies at most `expectedSize` bytes from `input` to `write`, hashing as it goes. Returns the SHA-256 in hex,
+     * or null if the stream was longer or shorter than expected.
+     */
+    fun copyAndHash(input: InputStream, expectedSize: Long, write: (ByteArray, Int) -> Unit,
+                    progress: (Long) -> Unit = {}): String? {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val r = input.read(buf)
+            if (r < 0) break
+            total += r
+            if (total > expectedSize) return null
+            md.update(buf, 0, r)
+            write(buf, r)
+            progress(total)
+        }
+        if (total != expectedSize) return null
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /** Constant-time compare of two hex digests. */
+    fun sameDigest(a: String, b: String): Boolean =
+        a.length == b.length && MessageDigest.isEqual(a.lowercase().toByteArray(), b.lowercase().toByteArray())
+}

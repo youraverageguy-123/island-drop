@@ -404,6 +404,9 @@ We love community contributions! To ensure high-quality updates, please follow t
   - BluetoothDrivers: true
     $name: Earbud details and controls (where supported)
     $description: For earbuds Island knows how to talk to, the Bluetooth tab shows the battery of each bud and the case, and a click on the device opens controls such as noise cancelling. Turn off to only ever show what Windows reports. Close the maker's own PC app (for example Galaxy Buds Client) first; only one app can talk to the buds at a time.
+  - BluetoothLowBattery: true
+    $name: Low-battery warnings for Bluetooth devices
+    $description: A short pill when a connected device's battery drops to 20% and again at 10% (mice, keyboards, headphones, any device that reports a battery). For earbuds Island knows, each bud and the case are watched separately, and a bud that is charging or in its case never warns.
   - BluetoothShowBattery: true
     $name: Show Bluetooth battery level
     $description: Reads battery level over BLE GATT when the device supports it. Not all classic Bluetooth devices report battery this way — when unavailable, only a Connected/Disconnected label is shown.
@@ -545,6 +548,12 @@ We love community contributions! To ensure high-quality updates, please follow t
   - IslandDropPhoneBattery: true
     $name: Island Drop shows your phone's battery
     $description: With the Island app on the phone, its battery shows in the corner of the expanded clock, and a short pill says when the phone is plugged in, unplugged, fully charged or low (20% and 10%). Right-click the island > Island Drop > Ring my phone works either way.
+  - IslandDropClipboardSync: false
+    $name: Island Drop copies to your phone automatically
+    $description: "Text you copy on the PC lands on the phone's clipboard a moment later, without a pill. Only short text (up to about 1,900 characters); for anything longer press Ctrl+Alt+P. Text that password managers mark as private is never sent. It goes end-to-end encrypted through the relay, which keeps nothing and can't see the text or its length, only that something was copied. Needs the Island app on the phone, with 'Copy from my PC automatically' turned on there too. Android doesn't let apps read the clipboard in the background, so the other direction stays one tap: the 'Send clipboard to PC' tile on the phone."
+  - IslandDropOpenLinks: false
+    $name: Island Drop opens links from your phone
+    $description: A link you share from the phone opens in your default browser straight away, instead of waiting on the island's Open button. Only web links (http and https) from your paired phone; anything else is handled as before.
   - IslandDropAddToTray: true
     $name: Island Drop puts received files on the File Tray
     $description: Also adds every file from the phone to the File Tray shelf, ready to drag somewhere. Turn off if you only want them in the save folder. Shared text and links always go to the tray.
@@ -1300,11 +1309,22 @@ inline bool DecryptMeta(const PairKeys& keys, const std::string& text, const cha
 // ── signals (PROTOCOL.md "Signals") ─────────────────────────────────────────
 // Small live messages over the WebSocket (phone battery, ring my phone). Never stored by the relay.
 constexpr int64_t kSignalMaxSkewMs = 120ll * 1000;
+constexpr size_t kMaxSignalChars = 2800;  // the relay's limit on one signal's base64url text
 
 inline bool SignalAad(const char* to, std::string* aad) {
     if (!to || (strcmp(to, "pc") != 0 && strcmp(to, "phone") != 0)) return false;
     *aad = std::string("island-signal-v1:") + to;
     return true;
+}
+
+// Clipboard sync (PROTOCOL.md, kind "clipboard"): the text plus a "p" filler, so every clipboard signal has the
+// same length and the relay can't tell a 6-digit code from a paragraph. "" if the text, once JSON-escaped, is
+// too long for one signal (the user sends that with Ctrl+Alt+P instead).
+constexpr size_t kClipboardQuotedMax = 1900;
+inline std::string ClipboardSignalFields(const std::string& utf8) {
+    const std::string quoted = JsonQuote(utf8);
+    if (quoted.size() > kClipboardQuotedMax) return std::string();
+    return "\"text\":" + quoted + ",\"p\":\"" + std::string(kClipboardQuotedMax - quoted.size(), 'x') + "\"";
 }
 
 // fields: extra JSON members, e.g. "\"ringing\":true" (may be empty). to: the receiving role. "" on failure.
@@ -2476,6 +2496,9 @@ constexpr uint8_t kFindStart = 160;
 constexpr uint8_t kFindStop = 161;
 constexpr uint8_t kEqData = 105;          // request (empty) and reply: every preset's curve + the custom one
 constexpr uint8_t kSetCustomEq = 137;     // [9, nine signed gains]; applies while Custom (EQ 7) is selected
+constexpr uint8_t kLockTouch = 144;       // [touch on, tap, double, triple, hold, call double, call hold], 0/1
+// Touch lock goes out only once a probe on real buds has shown the command takes (mod/test/buds-probe.ps1 -Raw).
+constexpr bool kTouchLockConfirmed = false;
 constexpr uint8_t kEqCustom = 7;          // EQ value meaning "Custom"
 constexpr int kEqBands = 9;               // 63, 125, 250, 500, 1k, 2k, 4k, 8k, 16k Hz
 constexpr int kEqMaxGain = 10;            // the phone app's range is -10 .. +10
@@ -2609,12 +2632,22 @@ struct Reading {
     int noise = -1;                            // 0 off, 1 noise cancelling, 2 ambient, 3 adaptive
     int eq = -1;
     int touchEnabled = -1;
+    int touchBits = -1;                        // extended status byte 10: bit 7 touch on, bits 0-5 the gestures
 };
 
 inline bool Same(const Reading& a, const Reading& b) {
     return a.left == b.left && a.right == b.right && a.caseLevel == b.caseLevel &&
            a.placementLeft == b.placementLeft && a.placementRight == b.placementRight &&
-           a.charging == b.charging && a.noise == b.noise && a.eq == b.eq && a.touchEnabled == b.touchEnabled;
+           a.charging == b.charging && a.noise == b.noise && a.eq == b.eq && a.touchEnabled == b.touchEnabled &&
+           a.touchBits == b.touchBits;
+}
+
+// Message 144 from the gesture bits the buds reported (byte 10), with only "touch on" changed: every
+// gesture keeps its setting. Bit order of byte 10: 7 touch, 3 tap, 2 double, 1 triple, 0 hold,
+// 4 double tap in a call, 5 hold in a call.
+inline std::vector<uint8_t> TouchLockPayload(uint8_t touchBits, bool touchOn) {
+    const auto bit = [touchBits](int b) { return uint8_t((touchBits >> b) & 1); };
+    return {uint8_t(touchOn ? 1 : 0), bit(3), bit(2), bit(1), bit(0), bit(4), bit(5)};
 }
 
 // Applies one message. True if anything shown changed.
@@ -2628,7 +2661,10 @@ inline bool Apply(uint8_t id, const uint8_t* p, size_t n, Reading* r) {
         r->placementRight = p[6] & 0x0F;
         r->caseLevel = level(p[7]);
         if (n > 9) r->eq = p[9];
-        if (n > 10) r->touchEnabled = (p[10] & 0x80) ? 1 : 0;
+        if (n > 10) {
+            r->touchEnabled = (p[10] & 0x80) ? 1 : 0;
+            r->touchBits = p[10];
+        }
         if (n > 12) r->noise = p[12];
     } else if (id == kStatusUpdated && n >= 7) {
         r->left = level(p[1]);
@@ -2662,6 +2698,7 @@ constexpr UINT WM_APP_MOUSE_WAKE = WM_APP + 0x446;
 // thread, so hotkey and backdrop changes are posted across and applied there.
 constexpr UINT WM_APP_APPLY_HOTKEY = WM_APP + 0x447;
 constexpr UINT WM_APP_APPLY_BACKDROP = WM_APP + 0x448;
+constexpr UINT WM_APP_OPEN_LINK = WM_APP + 0x449;  // lParam: new std::wstring*, freed by the window
 constexpr int ID_HIDE_SHOW_HOTKEY = 1;
 constexpr int ID_LOOKUP_HOTKEY = 2;
 constexpr int ID_SEND_CLIP_HOTKEY = 3;
@@ -3192,6 +3229,7 @@ struct Settings {
     bool bluetoothShowBattery = true;
     bool bluetoothTab = true;          // Modules.BluetoothTab: the Bluetooth devices tab
     bool bluetoothDrivers = true;      // Modules.BluetoothDrivers: per-brand details and controls
+    bool bluetoothLowBattery = true;   // Modules.BluetoothLowBattery: pills at 20% and 10%
     D2D1_COLOR_F privacyDotsMicHex = D2D1::ColorF(1.0f, 0.584f, 0.0f, 1.0f); // #FF9500
     D2D1_COLOR_F privacyDotsCamHex = D2D1::ColorF(0.133f, 0.776f, 0.239f, 1.0f); // #10B981
     float tintOpacity = 0.72f;
@@ -3272,6 +3310,8 @@ struct Settings {
     bool islandDropAskWhere = false;   // Modules.IslandDropAskWhere: a Save dialog for every received file
     bool islandDropAddToTray = true;   // Modules.IslandDropAddToTray: received files also go on the File Tray
     bool phoneBattery = true;          // Modules.IslandDropPhoneBattery: the phone's battery chip and pills
+    bool islandDropClipboardSync = false; // Modules.IslandDropClipboardSync: copied text goes to the phone
+    bool islandDropOpenLinks = false;  // Modules.IslandDropOpenLinks: links from the phone open right away
 
     // ── Media auto-expand exclusions (#62) ───────────────────────────────────
     std::vector<std::wstring> mediaExpandBlocklist;
@@ -3350,6 +3390,7 @@ struct ClipboardSnapshot {
     std::wstring appName;
     PixelsRef appIcon;
     PixelsRef imagePreview;  // decoded thumbnail when the clipboard holds an image
+    bool canSend = false;    // Island Drop is paired: the pill shows "To phone"
     double expiresAt = 0.0;
 };
 
@@ -3462,6 +3503,9 @@ struct BluetoothDeviceSnapshot {
     std::wstring deviceName;
     int batteryPercent = -1; // -1 = unknown/unavailable
     BluetoothDeviceCategory category = BluetoothDeviceCategory::Generic;
+    bool lowAlert = false;    // a low-battery warning rather than a connect / disconnect
+    std::wstring lowPart;     // "Left bud", "Case", … (empty: the device as a whole)
+    bool detailExtended = false;  // the pill already got its extra seconds for per-bud numbers
     double expiresAt = 0.0;
 };
 
@@ -3711,6 +3755,31 @@ struct DropHitGeometry {
 };
 DropHitGeometry g_dropHit;
 
+// The clipboard pill's "To phone" button (DrawClipboard writes, OverlayWndProc reads; render thread only).
+namespace ClipLayout {
+    constexpr float kBtnW = 78.0f;
+    constexpr float kBtnH = 28.0f;
+    constexpr float kPadR = 14.0f;
+    constexpr float kTtl = 2.5f;
+    constexpr float kTtlWithSend = 4.0f;
+}
+DropHitGeometry g_clipHit;
+
+bool ClipSendButtonAt(int clientX, int clientY) {
+    const DropHitGeometry& g = g_clipHit;
+    if (g.stamp == 0 || GetTickCount64() - g.stamp > 500) return false;
+    const float cx = (g.rect.left + g.rect.right) * 0.5f;
+    const float cy = (g.rect.top + g.rect.bottom) * 0.5f;
+    const float scale = g.scale < 0.05f ? 1.0f : g.scale;
+    const float x = (float(clientX) - cx) / scale + cx - g.rect.left;
+    const float y = (float(clientY) - cy) / scale + cy - g.rect.top;
+    const float width = g.rect.right - g.rect.left;
+    const float top = (g.rect.bottom - g.rect.top - ClipLayout::kBtnH) * 0.5f;
+    const float left = width - ClipLayout::kPadR - ClipLayout::kBtnW;
+    return y >= top - 4.0f && y <= top + ClipLayout::kBtnH + 4.0f && x >= left - 3.0f &&
+           x <= left + ClipLayout::kBtnW + 3.0f;
+}
+
 struct SharedState {
     MediaSnapshot media;
     std::vector<MediaSourceInfo> mediaSources;  // stable dock order
@@ -3741,6 +3810,18 @@ struct SharedState {
     DropSnapshot drop;
     DropPairSnapshot dropPair;
 };
+
+// The brand driver's per-bud numbers for the device on the Bluetooth pill, or null.
+inline const BluetoothDeviceDetail* BtPillDetail(const SharedState& state) {
+    if (!state.bluetoothDevice.connected) return nullptr;
+    for (const BluetoothListedDevice& d : state.bluetoothDevices) {
+        if (d.name == state.bluetoothDevice.deviceName && d.detail.valid &&
+            (d.detail.left >= 0 || d.detail.right >= 0)) {
+            return &d.detail;
+        }
+    }
+    return nullptr;
+}
 
 // The red "microphone muted" dot on the collapsed island. By default it only
 // replaces the orange in-use dot (an app is using the muted mic), so a muted,
@@ -3848,6 +3929,7 @@ std::atomic<uint64_t> g_artGenerationCounter = 0;
 HWND g_hwnd = nullptr;
 // Island Drop writes text from the phone to the clipboard; the Clipboard module skips that change.
 std::atomic<double> g_ignoreClipboardUntil{0.0};
+std::atomic<DWORD> g_ownClipboardSeq{0};  // GetClipboardSequenceNumber() right after Island Drop wrote the clipboard
 HANDLE g_stopEvent = nullptr;
 HANDLE g_settingsChangedEvent = nullptr;
 HANDLE g_renderThread = nullptr;
@@ -3918,6 +4000,8 @@ void IslandDropRingPhone(HWND hwnd);
 void IslandDropStopRing();
 void IslandDropRingTimedOut();
 constexpr UINT_PTR kRingTimerId = 0x4952;  // "IR": no answer to Ring my phone
+constexpr UINT_PTR kClipSyncTimerId = 0x4943;  // "IC": a pause after the last copy, then sync to the phone
+void IslandDropSyncClipboard(HWND hwnd);
 std::wstring HotkeyLabel(UINT modifiers, UINT vk);
 std::atomic<int> g_tabEdgeBump{0};            // +1 / -1: wheel or swipe pushed past the last / first tab
 std::atomic<double> g_tabLastPaintAt{0.0};    // last time the tab view painted a moving frame
@@ -5329,6 +5413,7 @@ void LoadSettings() {
     next.bluetoothShowBattery = Wh_GetIntSetting(L"Modules.BluetoothShowBattery") != 0;
     next.bluetoothTab = Wh_GetIntSetting(L"Modules.BluetoothTab") != 0;
     next.bluetoothDrivers = Wh_GetIntSetting(L"Modules.BluetoothDrivers") != 0;
+    next.bluetoothLowBattery = Wh_GetIntSetting(L"Modules.BluetoothLowBattery") != 0;
     next.doNotDisturbIndicator = Wh_GetIntSetting(L"Modules.DoNotDisturbIndicator") != 0;
     next.notificationRespectDnD = Wh_GetIntSetting(L"Modules.NotificationRespectDnD") != 0;
 
@@ -5402,6 +5487,8 @@ void LoadSettings() {
         next.islandDropAskWhere = Wh_GetIntSetting(L"Modules.IslandDropAskWhere") != 0;
         next.islandDropAddToTray = Wh_GetIntSetting(L"Modules.IslandDropAddToTray") != 0;
         next.phoneBattery = Wh_GetIntSetting(L"Modules.IslandDropPhoneBattery") != 0;
+        next.islandDropClipboardSync = Wh_GetIntSetting(L"Modules.IslandDropClipboardSync") != 0;
+        next.islandDropOpenLinks = Wh_GetIntSetting(L"Modules.IslandDropOpenLinks") != 0;
     }
 
     // ── Media auto-expand exclusions (#62) ───────────────────────────────────
@@ -8292,6 +8379,49 @@ const BluetoothDriver* BtDriverFor(const std::wstring& deviceName) {
     return nullptr;
 }
 
+// Low-battery warnings: the last level seen per device and part, so a warning fires once when the level
+// crosses 20% or 10% on the way down, and again only after it has been above that line. Any thread.
+std::mutex g_btLowMutex;
+std::unordered_map<std::wstring, int> g_btLowLast;
+
+void BtCheckLowBattery(const std::wstring& device, const std::wstring& part, int level, bool charging) {
+    if (level < 0 || level > 100) return;
+    int prev = -1;
+    {
+        std::lock_guard lock(g_btLowMutex);
+        const std::wstring key = device + L'\x1f' + part;
+        const auto it = g_btLowLast.find(key);
+        if (it != g_btLowLast.end()) prev = it->second;  // first reading after connecting: no warning
+        g_btLowLast[key] = level;
+    }
+    if (charging || prev < 0 || !GetSettingsCopy().bluetoothLowBattery) return;
+    if (!((prev > 10 && level <= 10) || (prev > 20 && level <= 20))) return;
+
+    BluetoothDeviceCategory category = BluetoothDeviceCategory::Generic;
+    {
+        std::lock_guard lock(g_btListMutex);
+        for (const BluetoothListedDevice& d : g_btList) {
+            if (d.name == device) category = d.category;
+        }
+    }
+    Wh_Log(L"Bluetooth: low battery - %s %s %d%%", device.c_str(), part.c_str(), level);
+    BluetoothDeviceSnapshot snapshot;
+    snapshot.active = true;
+    snapshot.connected = true;
+    snapshot.deviceName = device;
+    snapshot.category = category;
+    snapshot.batteryPercent = level;
+    snapshot.lowAlert = true;
+    snapshot.lowPart = part;
+    snapshot.detailExtended = true;
+    snapshot.expiresAt = NowSeconds() + 5.0;
+    {
+        std::lock_guard lock(g_stateMutex);
+        g_state.bluetoothDevice = std::move(snapshot);
+    }
+    TriggerNudge();
+}
+
 // Drivers report what they read (per-bud battery, noise mode, …) for a device by name.
 void BtSetDetail(const std::wstring& deviceName, const BluetoothDeviceDetail& detail) {
     {
@@ -8301,6 +8431,23 @@ void BtSetDetail(const std::wstring& deviceName, const BluetoothDeviceDetail& de
         }
     }
     PublishBluetoothList();
+    if (!detail.valid) return;
+    // The buds' own numbers arrive a few seconds after Windows' connect event: keep that pill up a little
+    // longer so they can be seen.
+    {
+        std::lock_guard lock(g_stateMutex);
+        BluetoothDeviceSnapshot& pill = g_state.bluetoothDevice;
+        const double now = NowSeconds();
+        if (pill.active && pill.connected && !pill.lowAlert && !pill.detailExtended && pill.deviceName == deviceName &&
+            now < pill.expiresAt && (detail.left >= 0 || detail.right >= 0)) {
+            pill.detailExtended = true;
+            pill.expiresAt = std::max(pill.expiresAt, now + 2.5);
+        }
+    }
+    const auto inCase = [](int placement) { return placement == 3 || placement == 4; };
+    BtCheckLowBattery(deviceName, Loc(L"Left bud"), detail.left, (detail.charging & 1) || inCase(detail.placementLeft));
+    BtCheckLowBattery(deviceName, Loc(L"Right bud"), detail.right, (detail.charging & 2) || inCase(detail.placementRight));
+    BtCheckLowBattery(deviceName, Loc(L"Case"), detail.caseLevel, (detail.charging & 4) != 0);
 }
 
 // Window thread: a chip on a device's detail page.
@@ -8455,6 +8602,8 @@ BluetoothDeviceDetail DetailFrom(const BudsCore::Reading& r, const BudsCore::EqT
     }
     d.hasFind = true;
     d.finding = finding;
+    d.hasTouchLock = BudsCore::kTouchLockConfirmed && r.touchBits >= 0;
+    d.touchLocked = r.touchEnabled == 0;
     return d;
 }
 
@@ -8536,6 +8685,14 @@ DWORD Session(const std::wstring& device, uint64_t address) {
                 changed |= sendFrame(BudsCore::kSetNoise, {uint8_t(c.value)}) && (reading.noise = c.value, true);
             } else if (c.command == BtCommand::Eq && ((c.value >= 0 && c.value <= 5) || c.value == BudsCore::kEqCustom)) {
                 changed |= sendFrame(BudsCore::kSetEq, {uint8_t(c.value)}) && (reading.eq = c.value, true);
+            } else if (c.command == BtCommand::TouchLock && BudsCore::kTouchLockConfirmed && reading.touchBits >= 0) {
+                // value 1 = lock (touch off), 0 = unlock.
+                const bool touchOn = c.value == 0;
+                if (sendFrame(BudsCore::kLockTouch, BudsCore::TouchLockPayload(uint8_t(reading.touchBits), touchOn))) {
+                    reading.touchBits = touchOn ? (reading.touchBits | 0x80) : (reading.touchBits & 0x7F);
+                    reading.touchEnabled = touchOn ? 1 : 0;
+                    changed = true;
+                }
             } else if (c.command == BtCommand::Find) {
                 finding = c.value != 0;
                 changed |= sendFrame(finding ? BudsCore::kFindStart : BudsCore::kFindStop, {});
@@ -8906,14 +9063,26 @@ void BtListAdd(const std::wstring& id, const std::wstring& name, BluetoothDevice
 }
 
 void BtListRemove(const std::wstring& id) {
+    std::vector<std::wstring> gone;
     {
         std::lock_guard lock(g_btListMutex);
         for (BluetoothListedDevice& d : g_btList) {
             d.ids.erase(std::remove(d.ids.begin(), d.ids.end(), id), d.ids.end());
+            if (d.ids.empty()) gone.push_back(d.name);
         }
         g_btList.erase(std::remove_if(g_btList.begin(), g_btList.end(),
                                       [](const BluetoothListedDevice& d) { return d.ids.empty(); }),
                        g_btList.end());
+    }
+    // A device that left starts fresh: its first reading after reconnecting never warns.
+    if (!gone.empty()) {
+        std::lock_guard lock(g_btLowMutex);
+        for (auto it = g_btLowLast.begin(); it != g_btLowLast.end();) {
+            const bool match = std::any_of(gone.begin(), gone.end(), [&](const std::wstring& n) {
+                return it->first.size() > n.size() && it->first.compare(0, n.size(), n) == 0 && it->first[n.size()] == L'\x1f';
+            });
+            it = match ? g_btLowLast.erase(it) : std::next(it);
+        }
     }
     PublishBluetoothList();
 }
@@ -8932,16 +9101,22 @@ bool PollBluetoothBatteries() {
             battery = TryReadBluetoothBatteryPercent(winrt::hstring(id), false);
             if (battery >= 0) break;
         }
-        std::lock_guard lock(g_btListMutex);
-        for (BluetoothListedDevice& d : g_btList) {
-            if (d.name != name) continue;
-            if (battery >= 0) {
-                d.battery = battery;
-                d.misses = 0;
-            } else {
-                ++d.misses;  // keeps the last known value
+        bool hasDetail = false;
+        {
+            std::lock_guard lock(g_btListMutex);
+            for (BluetoothListedDevice& d : g_btList) {
+                if (d.name != name) continue;
+                hasDetail = hasDetail || d.detail.valid;
+                if (battery >= 0) {
+                    d.battery = battery;
+                    d.misses = 0;
+                } else {
+                    ++d.misses;  // keeps the last known value
+                }
             }
         }
+        // Earbuds with a driver are watched per bud in BtSetDetail instead.
+        if (battery >= 0 && !hasDetail) BtCheckLowBattery(name, std::wstring(), battery, false);
     }
     PublishBluetoothList();
     std::lock_guard lock(g_btListMutex);
@@ -12372,21 +12547,56 @@ void UpdatePrivacyIndicators() {
     g_state.system.cameraApp = camApp;
 }
 
+// The clipboard must be open. True when the copying app asked clipboard tools to leave this content alone,
+// the way password managers do: "ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore",
+// or "CanIncludeInClipboardHistory" / "CanUploadToCloudClipboard" set to 0.
+bool ClipboardMarkedPrivate() {
+    static const UINT exclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+    static const UINT viewerIgnore = RegisterClipboardFormatW(L"Clipboard Viewer Ignore");
+    static const UINT history = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+    static const UINT cloud = RegisterClipboardFormatW(L"CanUploadToCloudClipboard");
+    if ((exclude && IsClipboardFormatAvailable(exclude)) || (viewerIgnore && IsClipboardFormatAvailable(viewerIgnore))) {
+        return true;
+    }
+    for (const UINT format : {history, cloud}) {
+        if (!format || !IsClipboardFormatAvailable(format)) continue;
+        HANDLE h = GetClipboardData(format);
+        if (!h || GlobalSize(h) < sizeof(DWORD)) continue;
+        const auto* value = static_cast<const DWORD*>(GlobalLock(h));
+        const bool no = value && *value == 0;
+        GlobalUnlock(h);
+        if (no) return true;
+    }
+    return false;
+}
+
+bool OpenClipboardRetry(HWND hwnd) {
+    for (int i = 0; i < 10; ++i) {
+        if (OpenClipboard(hwnd)) return true;
+        Sleep(15);
+    }
+    return false;
+}
+
+// The clipboard must be open. CF_UNICODETEXT, never read past the end of its memory block (another app may
+// have put text there without the closing zero).
+std::wstring ReadOpenClipboardText() {
+    std::wstring text;
+    if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+        if (auto* locked = static_cast<const wchar_t*>(GlobalLock(data))) {
+            text.assign(locked, wcsnlen(locked, GlobalSize(data) / sizeof(wchar_t)));
+            GlobalUnlock(data);
+        }
+    }
+    return text;
+}
+
 std::wstring ReadClipboardText(HWND hwnd) {
     std::wstring text;
     if (!OpenClipboard(hwnd)) {
         return text;
     }
-
-    HANDLE data = GetClipboardData(CF_UNICODETEXT);
-    if (data) {
-        auto* locked = static_cast<const wchar_t*>(GlobalLock(data));
-        if (locked) {
-            text = locked;
-            GlobalUnlock(data);
-        }
-    }
-
+    text = ReadOpenClipboardText();
     CloseClipboard();
     return text;
 }
@@ -12657,7 +12867,8 @@ void CaptureShellNotification(HWND hwnd) {
 
 void CaptureClipboard(HWND hwnd) {
     ClipboardSnapshot clip;
-    clip.expiresAt = NowSeconds() + 2.5;
+    clip.canSend = g_dropReady.load();
+    clip.expiresAt = NowSeconds() + (clip.canSend ? ClipLayout::kTtlWithSend : ClipLayout::kTtl);
     HWND owner = GetClipboardOwner();
     if (!owner) {
         owner = GetForegroundWindow();
@@ -12685,8 +12896,18 @@ void CaptureClipboard(HWND hwnd) {
         }
     }
 
-    std::wstring text = ReadClipboardText(hwnd);
-    if (!text.empty()) {
+    bool marked = false;
+    std::wstring text;
+    if (OpenClipboardRetry(hwnd)) {  // the privacy check and the read under one open
+        marked = ClipboardMarkedPrivate();
+        if (!marked) text = ReadOpenClipboardText();
+        CloseClipboard();
+    }
+    if (marked) {
+        clip.text = Loc(L"Copied \u00b7 hidden, marked private");
+        clip.canSend = false;  // "To phone" never offers what a password manager marked private
+        clip.active = true;
+    } else if (!text.empty()) {
         constexpr size_t maxChars = 96;
         std::replace(text.begin(), text.end(), L'\r', L' ');
         std::replace(text.begin(), text.end(), L'\n', L' ');
@@ -23843,9 +24064,15 @@ class Renderer {
     void DrawClipboard(const SharedState& state, D2D1_RECT_F rect) {
         if (rect.bottom - rect.top < 40.0f || rect.right - rect.left < 100.0f) return;
         const double now = NowSeconds();
-        const float ttl = 2.5f;
+        const bool canSend = state.clipboard.canSend && g_dropReady.load() && rect.right - rect.left > 240.0f;
+        const float ttl = state.clipboard.canSend ? ClipLayout::kTtlWithSend : ClipLayout::kTtl;
         const float remaining = Clamp(static_cast<float>(state.clipboard.expiresAt - now), 0.0f, ttl);
         const float progress = remaining / ttl;
+        g_clipHit.rect = rect;
+        g_clipHit.scale = g_settings.sizeScale;
+        g_clipHit.stamp = canSend ? GetTickCount64() : 0;
+        const float textRight =
+            canSend ? rect.right - ClipLayout::kPadR - ClipLayout::kBtnW - 10.0f : rect.right - 14.0f;
 
         const float cy = (rect.top + rect.bottom) * 0.5f;
         const float badgeSz = (rect.bottom - rect.top) - 16.0f;
@@ -23889,8 +24116,8 @@ class Renderer {
         const float tx = badge.right + 14.0f;
         const bool showBar = g_settings.statusCountdownProgress;
         D2D1_RECT_F titleRect = showBar
-            ? D2D1::RectF(tx, cy - 18.0f, rect.right - 14.0f, cy - 2.0f)
-            : D2D1::RectF(tx, cy - 16.0f, rect.right - 14.0f, cy - 1.0f);
+            ? D2D1::RectF(tx, cy - 18.0f, textRight, cy - 2.0f)
+            : D2D1::RectF(tx, cy - 16.0f, textRight, cy - 1.0f);
         mutedBrush_->SetOpacity(0.48f);
         const std::wstring clipTitle =
             state.clipboard.appName.empty()
@@ -23901,12 +24128,27 @@ class Renderer {
                            D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
         D2D1_RECT_F textRect = showBar
-            ? D2D1::RectF(tx, cy - 2.0f, rect.right - 14.0f, cy + 15.0f)
-            : D2D1::RectF(tx, cy - 1.0f, rect.right - 14.0f, cy + 16.0f);
+            ? D2D1::RectF(tx, cy - 2.0f, textRight, cy + 15.0f)
+            : D2D1::RectF(tx, cy - 1.0f, textRight, cy + 16.0f);
         DrawMarqueeText(state.clipboard.text.empty() ? std::wstring(Loc(L"Copied")) : state.clipboard.text,
                         textRect, textFormat_.Get(), textBrush_.Get(), now, 34.0f, marqueeClipboardCache_);
 
-        DrawCountdownProgress(tx, rect.right - 14.0f, rect.bottom - 6.0f, progress);
+        if (canSend) {
+            const float left = rect.right - ClipLayout::kPadR - ClipLayout::kBtnW;
+            const D2D1_RECT_F b = D2D1::RectF(left, cy - ClipLayout::kBtnH * 0.5f, left + ClipLayout::kBtnW,
+                                              cy + ClipLayout::kBtnH * 0.5f);
+            if (ID2D1SolidColorBrush* fill = AcquireBrush(WithAlpha(material_.accent, 0.24f))) {
+                target_->FillRoundedRectangle(D2D1::RoundedRect(b, 10.0f, 10.0f), fill);
+            }
+            const wchar_t* label = Loc(L"To phone");
+            if (boldTextFormat_) {
+                textBrush_->SetOpacity(0.96f);
+                target_->DrawTextW(label, static_cast<UINT32>(wcslen(label)), boldTextFormat_.Get(), b,
+                                   textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
+
+        DrawCountdownProgress(tx, textRight, rect.bottom - 6.0f, progress);
         mutedBrush_->SetOpacity(0.58f);
     }
 
@@ -24449,13 +24691,16 @@ class Renderer {
     void DrawBluetoothDevice(const SharedState& state, D2D1_RECT_F rect) {
         if (rect.bottom - rect.top < 24.0f || rect.right - rect.left < 140.0f) return;
         const double now = NowSeconds();
-        const float ttl = 4.0f;
+        const bool lowAlert = state.bluetoothDevice.lowAlert;
+        const float ttl = lowAlert ? 5.0f : 4.0f;
         const float remaining = Clamp(static_cast<float>(state.bluetoothDevice.expiresAt - now), 0.0f, ttl);
         const float progress = remaining / ttl;
 
         const bool connected = state.bluetoothDevice.connected;
         const int battery = state.bluetoothDevice.batteryPercent;
-        const bool hasBattery = g_settings.bluetoothShowBattery && battery >= 0;
+        const BluetoothDeviceDetail* buds = rect.right - rect.left > 300.0f ? BtPillDetail(state) : nullptr;
+        const bool hasBattery = !buds && (g_settings.bluetoothShowBattery || lowAlert) && battery >= 0;
+        const D2D1_COLOR_F lowRed = D2D1::ColorF(1.0f, 0.23f, 0.18f, 1.0f);
 
         const float cy = (rect.top + rect.bottom) * 0.5f;
         const float badgeSz = (rect.bottom - rect.top) - 16.0f;
@@ -24470,25 +24715,77 @@ class Renderer {
         DrawBluetoothCategoryIcon(badge, state.bluetoothDevice.category);
 
         ComPtr<ID2D1SolidColorBrush> dotBrush;
-        D2D1_COLOR_F dotColor = connected
-            ? D2D1::ColorF(0.19f, 0.83f, 0.38f, 1.0f)
-            : D2D1::ColorF(1.0f, 0.27f, 0.22f, 1.0f);
+        D2D1_COLOR_F dotColor = lowAlert ? D2D1::ColorF(1.0f, 0.62f, 0.04f, 1.0f)
+            : connected ? D2D1::ColorF(0.19f, 0.83f, 0.38f, 1.0f)
+                        : D2D1::ColorF(1.0f, 0.27f, 0.22f, 1.0f);
         target_->CreateSolidColorBrush(dotColor, &dotBrush);
         D2D1_POINT_2F dotCenter = D2D1::Point2F(badge.right - 4.5f, badge.bottom - 4.5f);
         target_->FillEllipse(D2D1::Ellipse(dotCenter, 4.5f, 4.5f), dotBrush.Get());
 
         const float tx = badge.right + 14.0f;
         const bool showBar = g_settings.statusCountdownProgress;
-        const float rightEdge = hasBattery ? rect.right - 62.0f : rect.right - 14.0f;
+        constexpr float kBudCol = 38.0f;
+        int budCols = 0;
+        if (buds) budCols = (buds->left >= 0) + (buds->right >= 0) + (buds->caseLevel >= 0);
+        const float rightEdge = buds ? rect.right - 14.0f - kBudCol * float(budCols) - 6.0f
+                                : hasBattery ? rect.right - 62.0f : rect.right - 14.0f;
 
-        mutedBrush_->SetOpacity(0.50f);
-        std::wstring label = std::wstring(Loc(L"Bluetooth")) + L" " + (connected ? Loc(L"Connected") : Loc(L"Disconnected"));
+        std::wstring label;
+        if (lowAlert) {
+            label = state.bluetoothDevice.lowPart.empty() ? std::wstring(Loc(L"Battery low"))
+                                                          : state.bluetoothDevice.lowPart + L" \u00b7 " + Loc(L"Battery low");
+        } else {
+            label = std::wstring(Loc(L"Bluetooth")) + L" " + (connected ? Loc(L"Connected") : Loc(L"Disconnected"));
+        }
         D2D1_RECT_F labelRect = showBar
             ? D2D1::RectF(tx, cy - 18.0f, rightEdge, cy - 2.0f)
             : D2D1::RectF(tx, cy - 16.0f, rightEdge, cy - 1.0f);
+        ID2D1SolidColorBrush* labelBrush = lowAlert ? AcquireBrush(lowRed) : nullptr;
+        if (!labelBrush) {
+            mutedBrush_->SetOpacity(0.50f);
+            labelBrush = mutedBrush_.Get();
+        }
         target_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()),
-                           smallTextFormat_.Get(), labelRect, mutedBrush_.Get(),
+                           smallTextFormat_.Get(), labelRect, labelBrush,
                            D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+        // Per-bud numbers from a brand driver: one small column each for the left bud, right bud and case.
+        if (buds && smallTextFormat_) {
+            struct Part {
+                const wchar_t* tag;
+                int level;
+                bool charging;
+            };
+            const Part parts[] = {{L"L", buds->left, (buds->charging & 1) != 0},
+                                  {L"R", buds->right, (buds->charging & 2) != 0},
+                                  {Loc(L"Case"), buds->caseLevel, (buds->charging & 4) != 0}};
+            float colLeft = rect.right - 14.0f - kBudCol * float(budCols);
+            smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            for (const Part& part : parts) {
+                if (part.level < 0) continue;
+                const D2D1_RECT_F tagRect = showBar ? D2D1::RectF(colLeft, cy - 18.0f, colLeft + kBudCol, cy - 2.0f)
+                                                    : D2D1::RectF(colLeft, cy - 16.0f, colLeft + kBudCol, cy - 1.0f);
+                const D2D1_RECT_F valRect = showBar ? D2D1::RectF(colLeft, cy - 2.0f, colLeft + kBudCol, cy + 15.0f)
+                                                    : D2D1::RectF(colLeft, cy - 1.0f, colLeft + kBudCol, cy + 16.0f);
+                mutedBrush_->SetOpacity(0.55f);
+                target_->DrawTextW(part.tag, static_cast<UINT32>(wcslen(part.tag)), smallTextFormat_.Get(), tagRect,
+                                   mutedBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                wchar_t value[16] = {};
+                swprintf_s(value, L"%d%%", part.level);
+                ID2D1SolidColorBrush* valueBrush =
+                    part.charging        ? AcquireBrush(D2D1::ColorF(0.19f, 0.83f, 0.38f, 1.0f))
+                    : part.level <= 20   ? AcquireBrush(lowRed)
+                                         : nullptr;
+                if (!valueBrush) {
+                    textBrush_->SetOpacity(0.92f);
+                    valueBrush = textBrush_.Get();
+                }
+                target_->DrawTextW(value, static_cast<UINT32>(wcslen(value)), smallTextFormat_.Get(), valRect,
+                                   valueBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                colLeft += kBudCol;
+            }
+            smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
 
         textBrush_->SetOpacity(0.95f);
         const std::wstring& name = state.bluetoothDevice.deviceName.empty()
@@ -25544,7 +25841,7 @@ Activity ActivityForKind(IslandKind kind, const Settings& settings, const Shared
             activity.height = 50.0f;
             break;
         case IslandKind::Bluetooth:
-            activity.width = 280.0f;
+            activity.width = BtPillDetail(state) ? 330.0f : 280.0f;
             activity.height = 54.0f;
             break;
         case IslandKind::Timer:
@@ -25622,8 +25919,8 @@ std::vector<IslandKind> ChooseActivities(const SharedState& state, const Setting
     if (state.device.active && now < state.device.expiresAt) {
         activities.push_back(IslandKind::Device);
     }
-    if (settings.bluetoothIndicator && state.bluetoothDevice.active &&
-        now < state.bluetoothDevice.expiresAt) {
+    if ((settings.bluetoothIndicator || (state.bluetoothDevice.lowAlert && settings.bluetoothLowBattery)) &&
+        state.bluetoothDevice.active && now < state.bluetoothDevice.expiresAt) {
         activities.push_back(IslandKind::Bluetooth);
     }
     if (settings.doNotDisturbIndicator && state.doNotDisturb.active &&
@@ -26706,6 +27003,32 @@ bool IsHttpLink(const std::wstring& text) {
     return _wcsnicmp(text.c_str(), L"https://", 8) == 0 || _wcsnicmp(text.c_str(), L"http://", 7) == 0;
 }
 
+// Stricter, for links opened without a click (Modules.IslandDropOpenLinks): a web link with a host, at most
+// 2,048 characters of the URL alphabet (RFC 3986). No quotes, spaces, carets or non-ASCII that could
+// change how the browser's command line reads it.
+bool IsSafeAutoOpenLink(const std::wstring& text) {
+    if (!IsHttpLink(text) || text.size() > 2048) return false;
+    const size_t start = text.find(L"://") + 3;
+    if (start >= text.size() || text[start] == L'/' || text[start] == L'@') return false;
+    static const wchar_t kAllowed[] = L"-._~:/?#[]@!$&'()*+,;=%";
+    for (const wchar_t c : text) {
+        const bool alnum = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9');
+        if (!alnum && !wcschr(kAllowed, c)) return false;
+    }
+    return true;
+}
+
+// ShellExecute wants a single-threaded apartment, so the island's window thread opens it (WM_APP_OPEN_LINK);
+// no extra thread that could outlive the mod. False if the window is gone.
+bool OpenLinkInBrowser(const std::wstring& url) {
+    HWND hwnd = ::g_hwnd;
+    if (!hwnd) return false;
+    auto* copy = new std::wstring(url);
+    if (PostMessageW(hwnd, WM_APP_OPEN_LINK, 0, reinterpret_cast<LPARAM>(copy))) return true;
+    delete copy;
+    return false;
+}
+
 // ── session ──────────────────────────────────────────────────────────────────
 Session CurrentSession() {
     std::lock_guard lock(g_mutex);
@@ -26900,6 +27223,10 @@ void ReceiveOne(const Settings& s, const PairKeys& keys, const InboxItem& item) 
         for (wchar_t& c : title) {
             if (c == L'\r' || c == L'\n' || c == L'\t') c = L' ';
         }
+        if (link && s.islandDropOpenLinks && IsSafeAutoOpenLink(w) && OpenLinkInBrowser(w)) {
+            SetPill(DropMode::Received, title, L"Opened link from phone", 5.0, 1.0f);
+            return;
+        }
         SetPill(DropMode::Received, title.empty() ? L"Text" : title,
                 copied ? (link ? L"Link from phone · copied, paste anywhere" : L"Text from phone · copied, paste anywhere")
                        : (link ? L"Link from phone · added to the File Tray" : L"Text from phone · added to the File Tray"),
@@ -27028,7 +27355,55 @@ DWORD SyncInbox(const Settings& s, const PairKeys& keys) {
 }
 
 // ── sending ──────────────────────────────────────────────────────────────────
+// Clipboard images are written here as PNGs just long enough to send them. Per-user temp folder (not the
+// mod's storage, which can be readable by every account on the PC).
+std::wstring OutboxDir() {
+    wchar_t temp[MAX_PATH + 1] = {};
+    const DWORD n = GetTempPathW(ARRAYSIZE(temp), temp);
+    if (n == 0 || n > MAX_PATH) return std::wstring();
+    std::wstring dir(temp, n);
+    if (!dir.empty() && dir.back() != L'\\') dir += L'\\';
+    return dir + L"IslandDrop\\outbox";
+}
+
+// True only for a file directly inside OutboxDir(): those are the only files Island Drop ever deletes.
+bool InOutbox(const std::wstring& path) {
+    const std::wstring dir = OutboxDir();
+    if (dir.empty() || path.size() <= dir.size() + 1 || path[dir.size()] != L'\\') return false;
+    if (path.find(L"..") != std::wstring::npos || path.find_first_of(L"\\/", dir.size() + 1) != std::wstring::npos) {
+        return false;
+    }
+    return CompareStringOrdinal(path.c_str(), int(dir.size()), dir.c_str(), int(dir.size()), TRUE) == CSTR_EQUAL;
+}
+
+// Leftovers from a crash or a send that never ran (the send queue doesn't survive a restart).
+void SweepOutbox() {
+    const std::wstring dir = OutboxDir();
+    if (dir.empty()) return;
+    // Never follow a junction or symlink planted in place of the folder (or its parent).
+    for (const std::wstring& d : {dir, dir.substr(0, dir.find_last_of(L'\\'))}) {
+        const DWORD attrs = GetFileAttributesW(d.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return;
+    }
+    WIN32_FIND_DATAW fd;
+    HANDLE find = FindFirstFileW((dir + L"\\*.png").c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+            DeleteFileW((dir + L"\\" + fd.cFileName).c_str());
+        }
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+}
+
 void SendOne(const std::wstring& path) {
+    // A clipboard image's temporary PNG goes away after the attempt, whether it worked or not.
+    struct OutboxCleanup {
+        std::wstring path;
+        ~OutboxCleanup() {
+            if (!path.empty()) DeleteFileW(path.c_str());
+        }
+    } cleanup{InOutbox(path) ? path : std::wstring()};
     const size_t slash = path.find_last_of(L"\\/");
     const std::wstring name = slash == std::wstring::npos ? path : path.substr(slash + 1);
     const DWORD attrs = GetFileAttributesW(path.c_str());
@@ -27130,7 +27505,12 @@ bool DropCopyToClipboard(const std::wstring& text) {
             memcpy(dst, text.c_str(), bytes);
             GlobalUnlock(mem);
             g_ignoreClipboardUntil.store(NowSeconds() + 1.5);
-            if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, mem)) ok = true;
+            if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, mem)) {
+                ok = true;
+                // Recognises this change later however late WM_CLIPBOARDUPDATE is handled (the time window above
+                // is only a fallback), so text from the phone is never previewed or synced back.
+                g_ownClipboardSeq.store(GetClipboardSequenceNumber());
+            }
         }
         if (!ok) GlobalFree(mem);
     }
@@ -27149,7 +27529,8 @@ bool SendSignal(const std::string& kind, const std::string& fields) {
     PairKeys keys;
     if (!sess.ok || !DeriveKeys(sess.pairId, sess.secret, &keys)) return false;
     const std::string data = EncryptSignal(keys, kind, fields, "phone");
-    return !data.empty() && g_socket.SendText("{\"type\":\"signal\",\"to\":\"phone\",\"data\":\"" + data + "\"}");
+    if (data.empty() || data.size() > kMaxSignalChars) return false;  // the relay drops bigger ones
+    return g_socket.SendText("{\"type\":\"signal\",\"to\":\"phone\",\"data\":\"" + data + "\"}");
 }
 
 // A file going to or from the phone keeps its progress pill: battery news never replaces it.
@@ -27228,6 +27609,7 @@ void HandleSignal(const PairKeys& keys, const std::string& data) {
 // ── threads ──────────────────────────────────────────────────────────────────
 DWORD WINAPI TransferThreadProc(void*) {
     const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    SweepOutbox();
     PairKeys keys;
     double nextSync = 0.0;
     double nextPing = 0.0;
@@ -27277,6 +27659,9 @@ DWORD WINAPI TransferThreadProc(void*) {
         if (!g_dropReady) {
             std::lock_guard lock(g_mutex);
             if (!g_sendQueue.empty() || !g_textQueue.empty()) {
+                for (const std::wstring& p : g_sendQueue) {
+                    if (InOutbox(p)) DeleteFileW(p.c_str());  // a clipboard image that will never be sent
+                }
                 g_sendQueue.clear();
                 g_textQueue.clear();
                 SetPill(DropMode::Info, L"Pair your phone first", L"Right-click the island › Island Drop › Pair phone", 5.0);
@@ -27316,6 +27701,7 @@ DWORD WINAPI TransferThreadProc(void*) {
         if (NowSeconds() >= nextPing) nextPing = NowSeconds() + kPingSeconds;
     }
 
+    SweepOutbox();  // clipboard images still queued when Island Drop stops
     if (SUCCEEDED(co)) CoUninitialize();
     return 0;
 }
@@ -27557,7 +27943,89 @@ void IslandDropWake() {
     if (g_dropWakeEvent) SetEvent(g_dropWakeEvent);
 }
 
-// Hotkey / menu: files copied in File Explorer are sent as files, otherwise the copied text.
+// Encodes 32-bit BGRA pixels as a PNG file with WIC. Window thread (COM is initialised there).
+bool WritePngFile(const BitmapPixels& px, const std::wstring& path) {
+    if (px.width == 0 || px.height == 0 || px.width > 16384 || px.height > 16384 ||
+        px.bgra.size() != size_t(px.width) * px.height * 4) {
+        return false;
+    }
+    bool ok = false;
+    {
+        ComPtr<IWICImagingFactory> factory;
+        ComPtr<IWICBitmap> bitmap;
+        ComPtr<IWICStream> stream;
+        ComPtr<IWICBitmapEncoder> encoder;
+        ComPtr<IWICBitmapFrameEncode> frame;
+        WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+        ok = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                        IID_PPV_ARGS(&factory))) &&
+             SUCCEEDED(factory->CreateBitmapFromMemory(px.width, px.height, GUID_WICPixelFormat32bppBGRA,
+                                                       px.width * 4, UINT(px.bgra.size()),
+                                                       const_cast<BYTE*>(px.bgra.data()), &bitmap)) &&
+             SUCCEEDED(factory->CreateStream(&stream)) &&
+             SUCCEEDED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
+             SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) &&
+             SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) &&
+             SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) && SUCCEEDED(frame->Initialize(nullptr)) &&
+             SUCCEEDED(frame->SetSize(px.width, px.height)) && SUCCEEDED(frame->SetPixelFormat(&format));
+        if (ok && !IsEqualGUID(format, GUID_WICPixelFormat32bppBGRA)) {
+            ComPtr<IWICFormatConverter> converter;
+            ok = SUCCEEDED(factory->CreateFormatConverter(&converter)) &&
+                 SUCCEEDED(converter->Initialize(bitmap.Get(), format, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                                 WICBitmapPaletteTypeCustom)) &&
+                 SUCCEEDED(frame->WriteSource(converter.Get(), nullptr));
+        } else if (ok) {
+            ok = SUCCEEDED(frame->WriteSource(bitmap.Get(), nullptr));
+        }
+        ok = ok && SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
+    }  // the stream closes the file here
+    if (!ok) DeleteFileW(path.c_str());
+    return ok;
+}
+
+// A copied image (Win+Shift+S, "Copy image" in a browser) as a PNG in the outbox, or "" if there is none.
+// The pixels come from the system's own CF_BITMAP conversion, so no clipboard header is parsed here.
+std::wstring SaveClipboardImagePng(HWND hwnd, bool* tooBig) {
+    constexpr uint64_t kMaxPngBytes = 50ull * 1024 * 1024;
+    *tooBig = false;
+    if (!IsClipboardFormatAvailable(CF_BITMAP) && !IsClipboardFormatAvailable(CF_DIB) &&
+        !IsClipboardFormatAvailable(CF_DIBV5)) {
+        return std::wstring();
+    }
+    BitmapPixels px;
+    try {
+        // Up to 7680 px on the long side (two 4K screens side by side); bigger images are scaled down.
+        if (!ReadClipboardImagePixels(hwnd, &px, 7680)) return std::wstring();
+    } catch (const std::bad_alloc&) {
+        *tooBig = true;
+        return std::wstring();
+    }
+    const std::wstring dir = IslandDrop::OutboxDir();
+    if (dir.empty()) return std::wstring();
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t base[64];
+    swprintf_s(base, L"Image %04u-%02u-%02u %02u-%02u-%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
+               st.wSecond);
+    std::wstring path;
+    for (int i = 1; i <= 50; ++i) {
+        path = dir + L"\\" + base + (i > 1 ? L" (" + std::to_wstring(i) + L")" : std::wstring()) + L".png";
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) break;
+    }
+    if (!WritePngFile(px, path)) return std::wstring();
+    WIN32_FILE_ATTRIBUTE_DATA fa = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) ||
+        ((uint64_t(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow) > kMaxPngBytes) {
+        DeleteFileW(path.c_str());
+        *tooBig = true;
+        return std::wstring();
+    }
+    return path;
+}
+
+// Hotkey / menu / the clipboard pill's "To phone": files copied in File Explorer are sent as files, then
+// copied text, then a copied image (as a PNG).
 void IslandDropSendClipboard(HWND hwnd) {
     if (!GetSettingsCopy().islandDrop) {
         IslandDrop::SetPill(DropMode::Info, L"Island Drop is off", L"Turn it on in the mod's settings first", 5.0);
@@ -27591,7 +28059,17 @@ void IslandDropSendClipboard(HWND hwnd) {
         return;
     }
     if (text.find_first_not_of(L" \t\r\n") == std::wstring::npos) {
-        IslandDrop::SetPill(DropMode::Info, L"Nothing to send", L"Copy some text or files first", 4.0);
+        bool tooBig = false;
+        const std::wstring png = SaveClipboardImagePng(hwnd, &tooBig);
+        if (!png.empty()) {
+            IslandDropQueueSend({png});
+            return;
+        }
+        if (tooBig) {
+            IslandDrop::SetPill(DropMode::Error, L"That image is too big", L"Over 50 MB as a PNG · save it as a file and send that", 6.0);
+            return;
+        }
+        IslandDrop::SetPill(DropMode::Info, L"Nothing to send", L"Copy some text, an image or files first", 4.0);
         return;
     }
     if (IslandDrop::ToUtf8(text).size() > 1024 * 1024) {
@@ -27604,6 +28082,55 @@ void IslandDropSendClipboard(HWND hwnd) {
         IslandDrop::g_textQueue.push_back(std::move(text));
     }
     IslandDropWake();
+}
+
+// Window thread, 600 ms after the last copy (Modules.IslandDropClipboardSync): copied text goes to the
+// phone's clipboard as a "clipboard" signal. Never for files, images, text a password manager marked
+// private, text that just came from the phone, or anything over the size one signal can carry.
+void IslandDropSyncClipboard(HWND hwnd) {
+    constexpr size_t kMaxSyncBytes = IslandDrop::kClipboardQuotedMax;
+    // Sync shares the relay's 120 signals a minute per pair with battery and ring signals: at most 20 a minute,
+    // so an app rewriting the clipboard nonstop can't crowd out "Ring my phone". Over the budget the timer comes
+    // back when there's room again and sends whatever is on the clipboard then.
+    constexpr size_t kSyncPerMinute = 20;
+    static std::deque<ULONGLONG> sentAt;
+    static size_t lastHash = 0;
+    const Settings s = GetSettingsCopy();
+    if (!s.islandDrop || !s.islandDropClipboardSync || !g_dropReady.load()) return;
+    if (NowSeconds() < g_ignoreClipboardUntil.load() || GetClipboardSequenceNumber() == g_ownClipboardSeq.load()) return;
+    const ULONGLONG nowTick = GetTickCount64();
+    while (!sentAt.empty() && nowTick - sentAt.front() >= 60000) sentAt.pop_front();
+    if (sentAt.size() >= kSyncPerMinute) {
+        SetTimer(hwnd, kClipSyncTimerId, UINT(60000 - (nowTick - sentAt.front()) + 50), nullptr);
+        return;
+    }
+    std::wstring text;
+    if (!OpenClipboardRetry(hwnd)) return;
+    const bool skip = ClipboardMarkedPrivate() || IsClipboardFormatAvailable(CF_HDROP);
+    if (!skip) {
+        if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+            const SIZE_T chars = GlobalSize(data) / sizeof(wchar_t);
+            if (chars <= kMaxSyncBytes + 1) {  // a UTF-16 unit is at least one UTF-8 byte
+                if (auto* locked = static_cast<const wchar_t*>(GlobalLock(data))) {
+                    text.assign(locked, wcsnlen(locked, chars));
+                    GlobalUnlock(data);
+                }
+            }
+        }
+    }
+    CloseClipboard();
+    if (skip || text.find_first_not_of(L" \t\r\n") == std::wstring::npos) return;
+    const std::string utf8 = IslandDrop::ToUtf8(text);
+    if (utf8.size() > kMaxSyncBytes) return;
+    const std::string fields = IslandDrop::ClipboardSignalFields(utf8);
+    if (fields.empty()) return;  // too long once escaped: Ctrl+Alt+P sends it as a message
+    // Only a hash of the last text is kept, so a copied secret doesn't linger in this process.
+    const size_t hash = std::hash<std::string>{}(utf8);
+    if (hash == lastHash) return;
+    if (IslandDrop::SendSignal("clipboard", fields)) {
+        lastHash = hash;
+        sentAt.push_back(nowTick);
+    }
 }
 
 void IslandDropQueueSend(const std::vector<std::wstring>& paths) {
@@ -27990,6 +28517,14 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ApplyHideShowHotkey();
             return 0;
 
+        case WM_APP_OPEN_LINK: {
+            std::unique_ptr<std::wstring> url(reinterpret_cast<std::wstring*>(lParam));
+            if (url && IslandDrop::IsSafeAutoOpenLink(*url)) {
+                ShellExecuteW(nullptr, L"open", url->c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            return 0;
+        }
+
         case WM_APP_APPLY_BACKDROP:
             ApplyBackdropMaterial(hwnd);
             return 0;
@@ -28066,8 +28601,13 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
 
         case WM_CLIPBOARDUPDATE:
-            if (g_settings.clipboard && NowSeconds() >= g_ignoreClipboardUntil.load()) {
-                CaptureClipboard(hwnd);
+            if (NowSeconds() >= g_ignoreClipboardUntil.load() &&
+                GetClipboardSequenceNumber() != g_ownClipboardSeq.load()) {
+                if (g_settings.clipboard) CaptureClipboard(hwnd);
+                // Copies in quick succession (or an app writing several formats) settle first.
+                if (g_settings.islandDrop && g_settings.islandDropClipboardSync && g_dropReady.load()) {
+                    SetTimer(hwnd, kClipSyncTimerId, 600, nullptr);
+                }
             }
             return 0;
 
@@ -28146,7 +28686,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                             dropButtons = DropButtonCount(g_state.drop);
                         }
                     }
-                    if (DropButtonAt(dp.x, dp.y, dropButtons) >= 0) {
+                    if (DropButtonAt(dp.x, dp.y, dropButtons) >= 0 || ClipSendButtonAt(dp.x, dp.y)) {
                         SetCursor(LoadCursorW(nullptr, IDC_HAND));
                         return TRUE;
                     }
@@ -28548,6 +29088,20 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     return 0;
                 }
 
+                // The clipboard pill's "To phone" button.
+                if (!kinds.empty() && kinds[0] == IslandKind::Clipboard && ClipSendButtonAt(xPos, yPos)) {
+                    IslandDropSendClipboard(hwnd);
+                    {
+                        std::lock_guard lock(g_stateMutex);
+                        g_state.clipboard.active = false;
+                        g_state.clipboard.expiresAt = 0.0;
+                    }
+                    g_clickExpanded = false;
+                    g_layoutDirty = true;
+                    TriggerNudge();
+                    return 0;
+                }
+
                 // Clicking an active transient notification or clipboard card immediately dismisses it cleanly.
                 // In a split layout (kinds.size() > 1), don't dismiss if clicking on the secondary pill on the right.
                 const bool onSecondarySplit = (kinds.size() > 1 && g_pillClientRect.valid &&
@@ -28798,6 +29352,11 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (wParam == kRingTimerId) {
                 KillTimer(hwnd, kRingTimerId);
                 IslandDropRingTimedOut();
+                return 0;
+            }
+            if (wParam == kClipSyncTimerId) {
+                KillTimer(hwnd, kClipSyncTimerId);
+                IslandDropSyncClipboard(hwnd);
                 return 0;
             }
             break;

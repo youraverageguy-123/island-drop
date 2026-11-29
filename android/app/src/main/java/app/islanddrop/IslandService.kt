@@ -144,6 +144,17 @@ class IslandService : Service() {
             }
         }
         scope.launch { while (isActive) { delay(5 * 60_000L); requestSync() } }   // safety net if a push was missed
+        scope.launch { while (isActive) { delay(60_000L); runCatching { dailyUpdateCheck() }; delay(59 * 60_000L) } }
+    }
+
+    /** Once a day at most: a notification when GitHub has a newer Island (once per version). */
+    private fun dailyUpdateCheck() {
+        if (!prefs.autoUpdate || !prefs.updateCheckDue()) return
+        prefs.lastUpdateCheck = System.currentTimeMillis()
+        val release = Updater(this).check() ?: return
+        if (prefs.notifiedVersion == release.version) return
+        prefs.notifiedVersion = release.version
+        Notices.nm(this).notify(Notices.ID_UPDATE, Notices.update(this, release.version))
     }
 
     private fun requestSync() { syncRequests.trySend(Unit) }
@@ -596,6 +607,36 @@ class IslandService : Service() {
             "status-request" -> sendStatus()
             "ring" -> startRinging()
             "ring-stop" -> stopRinging()
+            "clipboard" -> (s.body["text"] as? String)?.let { syncedClipboard(it, s.t) }
+        }
+    }
+
+    private var lastClipboardWrite = 0L
+
+    /**
+     * The PC's automatic clipboard sync: straight onto the clipboard. Only text newer than the last one applied
+     * (a relay holding back or replaying a signal can't put old text back), at most one write every 2 s. Android 13+
+     * shows its own "copied" preview; before that a quiet notification is the only sign it happened.
+     */
+    private fun syncedClipboard(text: String, t: Long) {
+        if (!prefs.clipboardSync || text.isEmpty() || text.length > 4000) return
+        if (t <= prefs.lastClipboardT) return
+        val now = System.currentTimeMillis()
+        if (now - lastClipboardWrite in 0 until 2_000L) return
+        lastClipboardWrite = now
+        prefs.lastClipboardT = t
+        runCatching {
+            getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("From your PC", text))
+        }.onSuccess {
+            if (Build.VERSION.SDK_INT < 33) {
+                Notices.nm(this).notify(Notices.ID_CLIPBOARD, Notification.Builder(this, Notices.CH_ACTIVITY)
+                    .setSmallIcon(R.drawable.ic_stat_island)
+                    .setContentTitle("Copied from your PC")
+                    .setContentText(text.take(80))
+                    .setTimeoutAfter(10_000)
+                    .setAutoCancel(true)
+                    .build())
+            }
         }
     }
 
@@ -734,6 +775,8 @@ fun formatBytes(n: Long): String {
  * How one incoming file is shown: the small card when the home screen (or Island) is on screen, otherwise a
  * heads-up notification. Both offer Pause and Decline; doing nothing accepts.
  */
+private val SAFE_LINK = Regex("^https?://[A-Za-z0-9._~:/?#\\[\\]@!$&'()*+,;=%-]+$", RegexOption.IGNORE_CASE)
+
 class ReceiveUi(
     private val service: IslandService,
     private val id: String,
@@ -803,8 +846,13 @@ class ReceiveUi(
         val copied = runCatching {
             service.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("From your PC", text))
         }.isSuccess
-        card?.finish(if (copied) "Copied · ready to paste" else "Received", 6000)
         val isUrl = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE).matches(text.trim())
+        if (isUrl && Prefs(service).openLinks && openLink(text.trim())) {
+            card?.finish("Opened link from your PC", 3000)
+            nm.cancel(notifId)
+            return
+        }
+        card?.finish(if (copied) "Copied · ready to paste" else "Received", 6000)
         val b = Notification.Builder(service, Notices.CH_ACTIVITY)
             .setSmallIcon(R.drawable.ic_stat_island)
             .setContentTitle(if (copied) "Text from your PC · copied" else "Text from your PC")
@@ -818,6 +866,22 @@ class ReceiveUi(
             b.addAction(Notification.Action.Builder(null, "Open", view).build())
         }
         nm.notify(notifId, b.build())
+    }
+
+    /**
+     * "Open links from my PC": only web links of the URL alphabet with a host, to a browser (CATEGORY_BROWSABLE).
+     * Android allows this from the background only with "Display over other apps"; otherwise the notification
+     * with its Open button stays.
+     */
+    private fun openLink(url: String): Boolean {
+        if (url.length > 2048 || !SAFE_LINK.matches(url)) return false
+        val uri = Uri.parse(url)
+        if (uri.scheme?.lowercase() !in setOf("http", "https") || uri.host.isNullOrEmpty()) return false
+        if (!android.provider.Settings.canDrawOverlays(service)) return false
+        return runCatching {
+            service.startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }.isSuccess
     }
 
     fun declined() {

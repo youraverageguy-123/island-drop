@@ -128,6 +128,23 @@ check(wrongAad, "PC rejects a block with the wrong final flag");
   check(sigRejects(await encryptSignal(keys.encKey, "x".repeat(40), {}, "pc")), "PC rejects an overlong kind");
   const tampered = fromPhone.slice(0, 20) + (fromPhone[20] === "A" ? "B" : "A") + fromPhone.slice(21);
   check(sigRejects(tampered), "PC rejects a tampered signal");
+  // Clipboard sync, built by the PC's own ClipboardSignalFields: padded so every clipboard signal is the same
+  // length (the relay can't tell a short code from a paragraph), under the relay's 2,800-character limit, and
+  // refused when the escaped text wouldn't fit.
+  const clip = (t) => run("signal-clip", pairing.pairId, pairing.secret, t);
+  const shortSig = clip("123456");
+  let longText = "";
+  while (Buffer.byteLength(longText + 'Grüße "quoted" · ') <= 1700) longText += 'Grüße "quoted" · ';
+  const longSig = clip(longText);
+  check(shortSig.length === longSig.length && longSig.length <= 2800,
+    `a 6-character and a ${Buffer.byteLength(longText)}-byte clipboard signal are both ${longSig.length} characters`);
+  const longBack = await decryptSignal(keys.encKey, longSig, "phone");
+  check(longBack.kind === "clipboard" && longBack.text === longText && /^x+$/.test(longBack.p),
+    "phone reads the synced text intact (quotes and non-ASCII included); the filler is only x");
+  check((await decryptSignal(keys.encKey, shortSig, "phone")).text === "123456", "short text arrives intact");
+  check(clip("\t".repeat(1500)) === "TOOLONG" && clip("a".repeat(1899)) === "TOOLONG",
+    "text too long once escaped is not synced (1,500 tabs, 1,899 letters)");
+  check(clip("a".repeat(1898)) !== "TOOLONG", "...the longest plain text that fits is 1,898 characters");
 }
 
 // 3. QR codes decode to the exact text.

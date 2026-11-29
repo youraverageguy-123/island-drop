@@ -12,6 +12,13 @@ web app can't do:
 - **The PC sees the phone's battery** (expanded clock, plus a pill on plug / unplug / full / low), and
   **Ring my phone** on the PC rings it at alarm volume for up to a minute, even on silent. Stop it from the
   notification, from the pill on the PC, or from the same menu.
+- **Clipboard from the PC:** with automatic sync on in the PC mod, text you copy on the PC is on the phone's
+  clipboard a moment later (switch: **Copy from my PC automatically**). The other way round stays one tap
+  (Android doesn't let apps read the clipboard in the background).
+- **Links from the PC can open straight away** (switch: **Open links from my PC**; needs "Display over other apps").
+- **Updates itself:** About › **Check for updates** (and once a day by itself) looks at this project's GitHub
+  releases. A new APK is only installed if its size and SHA-256 match the release, and Android still asks you to
+  confirm. It must also be the same app, a newer version, and signed with Island's key, which Android checks too.
 - Interrupted downloads resume where they stopped. The relay's replay protection and direction binding apply
   as on the PC (`PROTOCOL.md`).
 
@@ -43,7 +50,31 @@ Needs JDK 17+ and the Android SDK (platform 35, build-tools 35). `tools\gradle.p
 ```powershell
 powershell -File android\tools\gradle.ps1 assembleRelease
 ```
-The APK lands in `app\build\outputs\apk\release\` (signed with the debug key, for sideloading).
+This builds `app\build\outputs\apk\release\app-release-unsigned.apk`. To install or publish it, sign it:
+```powershell
+powershell -File android\tools\sign-release.ps1
+```
+It asks for the release key's password and writes `dist\Island.apk`.
+
+**The signing key.** Island 1.0 was signed with the PC's Android debug key, whose password is public. From 1.1.0
+releases are signed with Island's own release key, through APK Signature Scheme v3 key rotation:
+- a proof signed by the old key (`island-lineage.bin`) tells phones the new key may update the app;
+- with "rollback" off, once a phone has a release signed this way, an APK signed only with the old debug key
+  can't replace it.
+
+The self-updater checks the same thing before handing a download to Android: same package, higher version, and the
+installed app's current key in the APK's signing history.
+
+**One-time setup** on the build PC. Run it in your own terminal; it asks you to choose a password:
+```powershell
+powershell -File android\tools\new-release-key.ps1
+```
+It creates `island-release.jks` and `island-lineage.bin` in `%USERPROFILE%\.android`. Back up both, and
+`debug.keystore` from the same folder, somewhere offline, and keep the password in your password manager. Never
+commit them (`.gitignore` blocks `*.jks` and `*.keystore`). Without them no later version can update the app
+people already have.
+
+**Every release:** raise `versionCode` and `versionName` in `app/build.gradle.kts`, then build and sign as above.
 
 ## Tests
 ```powershell

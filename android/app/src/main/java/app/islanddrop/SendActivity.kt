@@ -130,6 +130,7 @@ object ShareHandoff {
 /** Starts the connection again after a reboot or an app update. */
 class BootReceiver : android.content.BroadcastReceiver() {
     override fun onReceive(context: android.content.Context, intent: Intent) {
+        if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) runCatching { Updater.clear(context) }
         if (PairStore(context).load() != null) runCatching { IslandService.start(context) }
     }
 }

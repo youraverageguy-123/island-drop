@@ -103,6 +103,15 @@ int wmain(int argc, wchar_t** argv) {
         return 0;
     }
 
+    if (cmd == "signal-clip" && argc >= 5) {
+        // signal-clip <pairId> <secret> <text>: a clipboard-sync signal for the phone, or TOOLONG.
+        PairKeys keys;
+        if (!DeriveKeys(A(argv[2]), A(argv[3]), &keys)) return 1;
+        const std::string fields = ClipboardSignalFields(A(argv[4]));
+        if (fields.empty()) { printf("TOOLONG\n"); return 0; }
+        printf("%s\n", EncryptSignal(keys, "clipboard", fields, "phone").c_str());
+        return 0;
+    }
     if (cmd == "signal-dec" && argc >= 5) {
         // signal-dec <pairId> <secret> <signal> [nowMs] [signal again...]: decrypts as the PC; a repeated
         // signal goes through SignalSeen like the mod does. Prints one line per signal.
