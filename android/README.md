@@ -19,9 +19,10 @@ It speaks the same protocol as the PC mod and the web app. The battery and ring 
 (`PROTOCOL.md` "Signals"), which need the current relay and PC mod.
 
 ## Install on the phone
-1. Copy `android/dist/Island.apk` to the phone and open it. Allow "Install unknown apps" for the app you
-   opened it with when Android asks.
-   Or, with USB debugging on: `adb install -r android\dist\Island.apk`.
+1. On the phone, download `Island.apk` from the
+   [latest release](https://github.com/youraverageguy-123/island-drop/releases/latest) and open it. Allow
+   "Install unknown apps" for your browser (or file manager) when Android asks. Needs Android 10 or later.
+   Or, with USB debugging on: `adb install -r android\dist\Island.apk` (the same APK is in `android/dist/`).
 2. Open **Island** and tap **Scan pairing QR**. On the PC: right-click the island → **Island Drop** →
    **Show pairing code** (or **Pair phone…**).
 3. Under **Permissions**, allow all four:

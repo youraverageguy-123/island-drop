@@ -27,8 +27,12 @@ both devices are online; for huge files on the same home Wi-Fi, LocalSend is fas
    `mod/dynamic-island-for-windows.wh.cpp`, then *Compile mod* and enable it. Disable the original
    "Dynamic Island for Windows" so only one island runs.
 3. In the fork's settings (Modules): turn on **Island Drop** and paste the relay URL.
-4. Right-click the island → **Island Drop** → **Pair phone…**, scan the code with the phone camera,
-   open it in Chrome, tap **Install app**, then under **Receiving** turn **Notifications** on.
+4. **Phone** — install the Android app from the
+   [latest release](https://github.com/youraverageguy-123/island-drop/releases/latest) (`Island.apk`; see
+   [`android/README.md`](android/README.md)). Then right-click the island → **Island Drop** → **Pair phone…**
+   and scan the code with **Scan pairing QR** in Island.
+   No app? Scan the code with the phone camera instead, open it in Chrome and tap **Install app** for the web
+   app; then under **Receiving** turn **Notifications** on.
 5. Where files land: on the PC, right-click the island → **Island Drop** → **Choose save folder…** (or
    **Ask where to save each file**); on the phone, **Receiving** → **Save files to**.
 
