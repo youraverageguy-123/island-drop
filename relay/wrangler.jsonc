@@ -1,0 +1,28 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "island-drop",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "observability": { "enabled": true },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    // The API, the share target, and the HTML pages (so the Worker can add CSP and other security
+    // headers). Scripts, styles, icons and the manifest are served directly, without a Worker request.
+    "run_worker_first": ["/*", "!/*.js", "!/*.css", "!/icons/*", "!/manifest.webmanifest"]
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "PAIRS", "class_name": "PairDO" }]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["PairDO"] }
+  ],
+  "vars": {
+    // Largest single message (ciphertext bytes): 200 GiB.
+    "MAX_BYTES": "214748364800",
+    // How much the relay holds per pair before uploads wait for the receiver: 1 GiB.
+    // Files bigger than this stream through while both devices are online.
+    "BUFFER_BYTES": "1073741824"
+  }
+}

@@ -1,0 +1,4 @@
+# Static files served without a Worker request (scripts, styles, icons, manifest).
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer

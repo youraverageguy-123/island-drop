@@ -1,0 +1,838 @@
+package app.islanddrop
+
+import android.app.Notification
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.Ringtone
+import android.media.RingtoneManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.BatteryManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.os.VibrationAttributes
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.provider.OpenableColumns
+import app.islanddrop.core.InboxItem
+import app.islanddrop.core.IslandCrypto
+import app.islanddrop.core.MiniJson
+import app.islanddrop.core.Relay
+import app.islanddrop.core.RelayError
+import app.islanddrop.core.SafeName
+import app.islanddrop.core.SignalSeen
+import app.islanddrop.core.asMap
+import app.islanddrop.core.TransferControl
+import app.islanddrop.core.TransferError
+import app.islanddrop.core.Transfers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.InputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Always-on service: keeps a small WebSocket open to the relay (the PC's "new file" pushes arrive on it),
+ * receives files one at a time with Pause / Decline, and sends what the user shares. Android requires a
+ * foreground notification for this; it lives in the silent "Connection" channel.
+ */
+class IslandService : Service() {
+    companion object {
+        const val ACTION_SEND = "app.islanddrop.SEND"
+        const val ACTION_PAUSE = "app.islanddrop.PAUSE"
+        const val ACTION_RESUME = "app.islanddrop.RESUME"
+        const val ACTION_DECLINE = "app.islanddrop.DECLINE"
+        const val ACTION_ACCEPT = "app.islanddrop.ACCEPT"
+        const val ACTION_CANCEL_SEND = "app.islanddrop.CANCEL_SEND"
+        const val ACTION_COPY = "app.islanddrop.COPY"
+        const val ACTION_UNPAIR = "app.islanddrop.UNPAIR"
+        const val ACTION_STOP_RING = "app.islanddrop.STOP_RING"
+        const val EXTRA_ID = "id"
+        const val EXTRA_TEXT = "text"
+        const val EXTRA_SHARE = "share"
+
+        @Volatile var status: String = "Not running"
+            private set
+        @Volatile var listener: (() -> Unit)? = null
+
+        fun start(context: Context) {
+            context.startForegroundService(Intent(context, IslandService::class.java))
+        }
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val syncLock = Mutex()
+    private val queue = Channel<Pair<InboxItem, IslandCrypto.Meta>>(Channel.UNLIMITED)
+    private val handled = ConcurrentHashMap.newKeySet<String>()        // ids queued, receiving or done
+    private val waitingAccept = ConcurrentHashMap<String, Pair<InboxItem, IslandCrypto.Meta>>()
+    private val receiving = ConcurrentHashMap<String, TransferControl>()
+    private val sending = ConcurrentHashMap<String, TransferControl>()
+    private val texts = ConcurrentHashMap<String, String>()
+    // noncePrefixes queued, waiting for Accept or receiving: a relay listing one message under several ids
+    // must not get it saved twice.
+    private val activePrefixes = ConcurrentHashMap.newKeySet<String>()
+    // Inbox checks are coalesced: a flood of "new" pushes from the relay costs one check at a time.
+    private val syncRequests = Channel<Unit>(Channel.CONFLATED)
+    private val notifIds = AtomicInteger(100)
+    private var socket: WebSocket? = null
+    @Volatile private var lastPong = 0L
+    @Volatile private var openedAt = 0L
+    private var socketJob: Job? = null
+    private lateinit var pairs: PairStore
+    private lateinit var prefs: Prefs
+    private lateinit var saver: FileSaver
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private val busy = AtomicInteger(0)
+    private val netCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) { socket?.cancel() }   // new network: reconnect at once
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        Notices.setup(this)
+        pairs = PairStore(this)
+        prefs = Prefs(this)
+        saver = FileSaver(this)
+        // A send that was still running when the app was killed never finished.
+        runCatching {
+            val history = Stores.history(this)
+            for (e in history.all()) if (e.sent && e.status == "sending") history.update(e.id) { it.copy(status = "failed") }
+        }
+        startForeground(Notices.ID_CONNECTION, Notices.connection(this, "Connecting…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(netCallback)
+        // The sticky battery broadcast arrives at once with the current level, then on every change.
+        val battery = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(batteryReceiver, battery, RECEIVER_NOT_EXPORTED)
+        else registerReceiver(batteryReceiver, battery)
+        socketJob = scope.launch { socketLoop() }
+        // One failing receive must not end the queue (runCatching also catches Errors).
+        scope.launch { for ((item, meta) in queue) runCatching { receive(item, meta) } }
+        scope.launch {
+            for (r in syncRequests) {
+                runCatching { sync() }
+                delay(1_000L)                                  // at most one inbox check a second
+            }
+        }
+        scope.launch { while (isActive) { delay(5 * 60_000L); requestSync() } }   // safety net if a push was missed
+    }
+
+    private fun requestSync() { syncRequests.trySend(Unit) }
+
+    override fun onDestroy() {
+        runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(netCallback) }
+        runCatching { unregisterReceiver(batteryReceiver) }
+        stopRinging()
+        socket?.cancel()
+        scope.cancel()
+        setStatus("Not running")
+        super.onDestroy()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val id = intent?.getStringExtra(EXTRA_ID)
+        when (intent?.action) {
+            ACTION_SEND -> handleShare(intent)
+            ACTION_PAUSE -> id?.let { receiving[it]?.pause() }
+            ACTION_RESUME -> id?.let { receiving[it]?.resume() }
+            ACTION_DECLINE -> id?.let { decline(it) }
+            ACTION_ACCEPT -> id?.let { accept(it) }
+            ACTION_CANCEL_SEND -> id?.let { sending[it]?.cancel() }
+            ACTION_STOP_RING -> stopRinging()
+            ACTION_COPY -> id?.let { key ->
+                texts[key]?.let { getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Island", it)) }
+            }
+            ACTION_UNPAIR -> scope.launch {
+                pairs.load()?.relay()?.unpair()
+                pairs.clear()
+                // The replay list is kept: noncePrefixes are random per message, so old entries never hurt a new
+                // pairing, while clearing it would let a relay replay the last 48 h after a re-pair.
+                stopSelf()
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun setStatus(s: String) {
+        status = s
+        if (s != "Not running") Notices.nm(this).notify(Notices.ID_CONNECTION, Notices.connection(this, s))
+        listener?.invoke()
+    }
+
+    // ── connection ────────────────────────────────────────────────────────────
+    private suspend fun socketLoop() {
+        var backoff = 1_000L
+        while (scope.isActive) {
+            val pairing = pairs.load()
+            if (pairing == null) {
+                setStatus("Not paired")
+                stopSelf()
+                return
+            }
+            val relay = pairing.relay()
+            live = pairing
+            val closed = Channel<String>(1)
+            setStatus("Connecting…")
+            openedAt = 0L
+            socket = relay.websocket(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    lastPong = System.currentTimeMillis()
+                    openedAt = lastPong
+                    setStatus("Connected · ready for files from your PC")
+                    requestSync()
+                    sendStatus()                                   // the PC shows the battery right away
+                }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (text == "pong") { lastPong = System.currentTimeMillis(); return }
+                    if (text.contains("\"signal\"")) { onSignalFrame(text); return }
+                    if (text.contains("\"new\"")) requestSync()
+                }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { closed.trySend(if (code == 4001) "unpaired" else "closed") }
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    closed.trySend(if (response?.code == 401) "unpaired" else "failed")
+                }
+            })
+            // Keepalive: "ping" every 2 min (answered by the relay without waking it); no "pong" = dead link.
+            val pinger = scope.launch {
+                while (isActive) {
+                    delay(120_000L)
+                    socket?.send("ping")
+                    delay(30_000L)
+                    if (System.currentTimeMillis() - lastPong > 150_000L) socket?.cancel()
+                }
+            }
+            val why = closed.receive()
+            pinger.cancel()
+            if (why == "unpaired") {
+                setStatus("Unpaired on the PC. Pair again.")
+                pairs.clear()
+                stopSelf()
+                return
+            }
+            setStatus("Reconnecting…")
+            // Back off unless the connection actually lasted: a relay that accepts and drops the socket at once
+            // must not get a reconnect (and an inbox check) every 2 s forever.
+            val lasted = openedAt > 0 && System.currentTimeMillis() - openedAt > 60_000L
+            backoff = if (lasted) 2_000L else minOf(backoff * 2, 60_000L)
+            delay(backoff)
+        }
+    }
+
+    /** Looks at the inbox: queues new files (or asks first), drops replays. */
+    private suspend fun sync() = syncLock.withLock {
+        val pairing = pairs.load() ?: return@withLock
+        val relay = pairing.relay()
+        runCatching { checkDelivered() }                 // only asks the relay while something is unconfirmed
+        val items = try { relay.inbox("phone") } catch (e: Exception) { return@withLock }
+        val seen = Stores.seen(this)
+        for (item in items) {
+            if (item.id in handled) continue
+            val meta = try {
+                IslandCrypto.decryptMeta(pairing.keys.encKey, item.meta, "phone")
+            } catch (e: Exception) {
+                continue   // not readable with our key (or not for us): leave it
+            }
+            if (seen.isReplay(meta)) {                  // stale or already saved: the relay is replaying it
+                seen.add(meta.noncePrefix, meta.t)
+                relay.delete(item.id)
+                continue
+            }
+            if (!activePrefixes.add(meta.noncePrefix)) continue   // the same message under another id
+            handled.add(item.id)
+            if (prefs.autoAccept || prefs.resumeOf(item.id) != null) queue.trySend(item to meta) else askFirst(item, meta)
+        }
+    }
+
+    // ── receiving ─────────────────────────────────────────────────────────────
+    private fun askFirst(item: InboxItem, meta: IslandCrypto.Meta) {
+        waitingAccept[item.id] = item to meta
+        val n = notifId(item.id)
+        Notices.nm(this).notify(n, Notification.Builder(this, Notices.CH_INCOMING)
+            .setSmallIcon(R.drawable.ic_stat_island)
+            .setContentTitle(if (meta.kind == "text") "Text from your PC" else "Your PC wants to send")
+            .setContentText("${SafeName.of(meta.name)} · ${formatBytes(meta.size)}")
+            .addAction(Notification.Action.Builder(null, "Accept", Notices.serviceAction(this, ACTION_ACCEPT, item.id, n * 10 + 1)).build())
+            .addAction(Notification.Action.Builder(null, "Decline", Notices.serviceAction(this, ACTION_DECLINE, item.id, n * 10 + 2)).build())
+            .setCategory(Notification.CATEGORY_MESSAGE)
+            .build())
+    }
+
+    private fun accept(id: String) {
+        val pending = waitingAccept.remove(id) ?: return
+        queue.trySend(pending)
+    }
+
+    private fun decline(id: String) {
+        val running = receiving[id]
+        if (running != null) { running.cancel(); return }    // receive() cleans up
+        val pending = waitingAccept.remove(id)
+        Notices.nm(this).cancel(notifId(id))
+        scope.launch {
+            try {
+                val pairing = pairs.load() ?: return@launch
+                pending?.second?.let { Stores.seen(this@IslandService).add(it.noncePrefix, it.t) }   // before the delete
+                pairing.relay().delete(id)
+            } finally {
+                pending?.second?.let { activePrefixes.remove(it.noncePrefix) }
+            }
+        }
+    }
+
+    private val notifMap = ConcurrentHashMap<String, Int>()
+    private fun notifId(id: String) = notifMap.getOrPut(id) { notifIds.incrementAndGet() }
+
+    private fun receive(item: InboxItem, meta: IslandCrypto.Meta) {
+        try {
+            receiveOne(item, meta)
+        } finally {
+            activePrefixes.remove(meta.noncePrefix)
+        }
+    }
+
+    /** Where an interrupted receive continues: only if the file still holds exactly the parts we wrote. */
+    private fun resumePoint(id: String, meta: IslandCrypto.Meta): Pair<Uri, Int>? {
+        val (uri, done) = prefs.resumeOf(id) ?: return null
+        val parts = IslandCrypto.blockCount(meta.size)
+        val len = saver.length(uri)
+        val k = if (len > 0 && len % IslandCrypto.CHUNK == 0L) len / IslandCrypto.CHUNK else -1L
+        // The record is written after each part, so the file may be one part ahead of it (killed in between),
+        // never behind. Anything else (deleted, replaced or changed file): start over, never append to it.
+        if (k >= 1 && k < parts && (k == done.toLong() || k == done.toLong() + 1)) return uri to (k.toInt() + 1)
+        if (saver.isMediaStore(uri)) saver.discard(uri)    // our own pending item (MediaStore ids aren't reused)
+        prefs.clearResume(id)
+        return null
+    }
+
+    private fun receiveOne(item: InboxItem, meta: IslandCrypto.Meta) {
+        val pairing = pairs.load() ?: return
+        val relay = pairing.relay()
+        val seenNow = Stores.seen(this)
+        if (seenNow.isReplay(meta)) {        // saved meanwhile under another id, or went stale while waiting
+            seenNow.add(meta.noncePrefix, meta.t)
+            relay.delete(item.id)
+            return
+        }
+        val control = TransferControl()
+        receiving[item.id] = control
+        val name = SafeName.of(meta.name)
+        val ui = ReceiveUi(this, item.id, name, meta, notifId(item.id), control)
+        control.onChange = { ui.refresh() }
+        holdAwake(true)
+        val seen = Stores.seen(this)
+        var target: FileSaver.Target? = null
+        try {
+            ui.start()
+            if (meta.kind == "text") {
+                if (meta.size > 1_048_576) throw TransferError("relay", "Text too long")
+                val out = ByteArrayOutputStream()
+                Transfers.receive(relay, pairing.keys.encKey, item.id, meta, { out.write(it) }, { d, t -> ui.progress(d, t) },
+                    control, deleteWhenDone = false)
+                seen.add(meta.noncePrefix, meta.t)               // remembered before the relay forgets it
+                relay.delete(item.id)
+                val text = String(out.toByteArray(), Charsets.UTF_8)
+                texts[item.id] = text
+                ui.text(text)
+                remember(ReceivedHistory.Entry(item.id, name, meta.size, "text/plain", System.currentTimeMillis(), null, null,
+                    text.take(ReceivedHistory.TEXT_MAX)))
+            } else {
+                val resume = resumePoint(item.id, meta)
+                val startPart = resume?.second ?: 1
+                val uri = resume?.first ?: saver.create(name, meta.mime).also { target = it }.uri
+                if (target == null) target = FileSaver.Target(uri, saver.folderLabel(), saver.isMediaStore(uri))
+                saver.open(uri, append = resume != null).use { out ->
+                    Transfers.receive(relay, pairing.keys.encKey, item.id, meta, { out.write(it) }, { d, t ->
+                        prefs.setResume(item.id, uri, d)
+                        ui.progress(d, t)
+                    }, control, startPart, deleteWhenDone = false)
+                }
+                saver.finish(uri)
+                prefs.clearResume(item.id)
+                seen.add(meta.noncePrefix, meta.t)               // remembered before the relay forgets it
+                relay.delete(item.id)
+                val mime = saver.mimeFor(name, meta.mime)
+                ui.saved(target!!.label, uri, mime)
+                remember(ReceivedHistory.Entry(item.id, saver.displayName(uri) ?: name, meta.size, mime,
+                    System.currentTimeMillis(), uri, target!!.label, null))
+            }
+        } catch (e: TransferError) {
+            when (e.code) {
+                "declined" -> {
+                    target?.let { saver.discard(it.uri) }
+                    prefs.clearResume(item.id)
+                    seen.add(meta.noncePrefix, meta.t)
+                    relay.delete(item.id)
+                    ui.declined()
+                }
+                "network" -> {
+                    ui.failed("Connection lost · will resume")
+                    handled.remove(item.id)                     // the next sync resumes from the saved part
+                }
+                else -> {
+                    target?.let { saver.discard(it.uri) }
+                    prefs.clearResume(item.id)
+                    relay.delete(item.id)
+                    ui.failed(e.message ?: "Failed")
+                }
+            }
+        } catch (e: Exception) {
+            target?.let { saver.discard(it.uri) }
+            prefs.clearResume(item.id)
+            ui.failed(e.message ?: "Couldn't save it")
+        } finally {
+            receiving.remove(item.id)
+            holdAwake(false)
+        }
+    }
+
+    private fun remember(e: ReceivedHistory.Entry) {
+        runCatching { Stores.history(this).add(e) }
+        listener?.invoke()
+    }
+
+    // ── sending (share sheet) ─────────────────────────────────────────────────
+    private fun handleShare(intent: Intent) {
+        // Files arrive already open (see SendActivity: the sharing app's read grant ends with that activity).
+        val files = intent.getStringExtra(EXTRA_SHARE)?.let(ShareHandoff::take).orEmpty()
+        val text = intent.getStringExtra(EXTRA_TEXT)
+        scope.launch {
+            val pairing = pairs.load()
+            if (pairing == null) { files.forEach { it.close() }; return@launch }
+            for (file in files) {
+                // A shared file can be anything another app chose: failing to read it must not crash the service.
+                runCatching { sendShared(pairing, file) }.onFailure { e ->
+                    Notices.nm(this@IslandService).notify(notifIds.incrementAndGet(), Notification.Builder(this@IslandService, Notices.CH_ACTIVITY)
+                        .setSmallIcon(R.drawable.ic_stat_island)
+                        .setContentTitle("Couldn't send ${file.name}")
+                        .setContentText(if (e is SecurityException) "Island isn't allowed to read it" else (e.message ?: "Can't read it"))
+                        .setTimeoutAfter(10_000)
+                        .build())
+                }
+            }
+            if (!text.isNullOrBlank()) runCatching { sendText(pairing, text) }
+        }
+    }
+
+    private fun sendText(pairing: PairStore.Pairing, text: String) {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        val isUrl = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE).matches(text.trim())
+        send(pairing, if (isUrl) "shared-link.txt" else "shared-text.txt", if (isUrl) "text/uri-list" else "text/plain",
+            "text", bytes.size.toLong(), text) { bytes.inputStream() }
+    }
+
+    private fun sendShared(pairing: PairStore.Pairing, file: ShareHandoff.Item) {
+        var temp: File? = null
+        try {
+            var size = file.size
+            if (size < 0) {
+                // A stream of unknown length (e.g. a cloud photo): copy it first so the relay knows how big it is.
+                val t = File.createTempFile("share", ".bin", cacheDir)
+                temp = t
+                file.fd.createInputStream().use { i -> t.outputStream().use { i.copyTo(it) } }
+                size = t.length()
+            }
+            send(pairing, file.name, file.mime, "file", size) { temp?.inputStream() ?: file.fd.createInputStream() }
+        } finally {
+            file.close()
+            temp?.delete()
+        }
+    }
+
+    private fun send(pairing: PairStore.Pairing, name: String, mime: String, kind: String, size: Long, text: String? = null,
+                     open: () -> InputStream) {
+        val key = "send-${System.nanoTime()}"
+        val control = TransferControl()
+        sending[key] = control
+        // In the list right away as "Sending…", then "Waiting for the PC", then "Delivered" once the PC has it.
+        val history = Stores.history(this)
+        runCatching {
+            history.add(ReceivedHistory.Entry(key, name, size, mime, System.currentTimeMillis(), null, null,
+                text?.take(ReceivedHistory.TEXT_MAX), dir = "out", status = "sending"))
+        }
+        listener?.invoke()
+        fun mark(status: String, msgId: String? = null) {
+            runCatching { history.update(key) { it.copy(status = status, msgId = msgId ?: it.msgId) } }
+            listener?.invoke()
+        }
+        val n = notifIds.incrementAndGet()
+        val nm = Notices.nm(this)
+        fun post(text: String, fraction: Float, ongoing: Boolean) {
+            val b = Notification.Builder(this, Notices.CH_ACTIVITY)
+                .setSmallIcon(R.drawable.ic_stat_island)
+                .setContentTitle(name)
+                .setContentText(text)
+                .setOnlyAlertOnce(true)
+                .setOngoing(ongoing)
+            if (ongoing) {
+                b.setProgress(1000, (fraction * 1000).toInt(), false)
+                b.addAction(Notification.Action.Builder(null, "Cancel", Notices.serviceAction(this, ACTION_CANCEL_SEND, key, n)).build())
+            } else {
+                b.setTimeoutAfter(6_000)
+            }
+            nm.notify(n, b.build())
+        }
+        holdAwake(true)
+        var lastPost = 0L
+        try {
+            post("Sending to your PC…", 0f, true)
+            val msgId = open().use { input ->
+                Transfers.send(pairing.relay(), pairing.keys.encKey, input, size, kind, name, mime, { sent, total, waiting ->
+                    val now = System.currentTimeMillis()
+                    if (now - lastPost > 500 || sent == total) {
+                        lastPost = now
+                        val pct = if (total > 0) (sent * 100 / total) else 100
+                        post(if (waiting) "$pct% · waiting for the PC to catch up" else "Sending to your PC · $pct%",
+                            if (total > 0) sent.toFloat() / total else 1f, true)
+                    }
+                }, control)
+            }
+            post("Sent to your PC ✓", 1f, false)
+            mark("sent", msgId)
+            // The PC says "received" over the socket; if that was missed, look at its inbox a little later.
+            scope.launch { delay(20_000L); checkDelivered() }
+            scope.launch { delay(3 * 60_000L); checkDelivered() }
+        } catch (e: Exception) {
+            val cancelled = e is TransferError && e.code == "declined"
+            val msg = when {
+                cancelled -> "Cancelled"
+                e is RelayError && e.status == 401 -> "This phone is no longer paired"
+                else -> "Couldn't send: ${e.message}"
+            }
+            post(msg, 0f, false)
+            mark(if (cancelled) "cancelled" else "failed")
+        } finally {
+            sending.remove(key)
+            holdAwake(false)
+        }
+    }
+
+    // ── signals: battery to the PC, ring on request (PROTOCOL.md "Signals") ──
+    @Volatile private var live: PairStore.Pairing? = null
+    private val signalSeen = SignalSeen()
+    private var batteryLevel = -1
+    private var batteryCharging = false
+    private var sentLevel = -1
+    private var sentCharging = false
+    private var sentAt = 0L
+
+    private val batteryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+            if (level < 0 || scale <= 0) return
+            val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
+            onBattery((level * 100 / scale).coerceIn(0, 100), plugged)
+        }
+    }
+
+    /** Sends on plug / unplug, at 20 / 10 / 100 %, otherwise at most every 2 min while the level moves. */
+    @Synchronized
+    private fun onBattery(level: Int, charging: Boolean) {
+        batteryLevel = level
+        batteryCharging = charging
+        val crossed = (sentLevel > 20 && level <= 20) || (sentLevel > 10 && level <= 10) || (sentLevel in 0..99 && level >= 100)
+        val due = level != sentLevel && System.currentTimeMillis() - sentAt >= 120_000L
+        if (sentLevel < 0 || charging != sentCharging || crossed || due) sendStatus()
+    }
+
+    @Synchronized
+    private fun sendStatus() {
+        if (batteryLevel < 0) return
+        if (sendSignal("status", mapOf("battery" to batteryLevel, "charging" to batteryCharging, "name" to deviceName()))) {
+            sentLevel = batteryLevel
+            sentCharging = batteryCharging
+            sentAt = System.currentTimeMillis()
+        }
+    }
+
+    private fun deviceName(): String =
+        runCatching { android.provider.Settings.Global.getString(contentResolver, android.provider.Settings.Global.DEVICE_NAME) }
+            .getOrNull()?.takeIf { it.isNotBlank() } ?: Build.MODEL
+
+    /** Over the live socket only: a signal for a PC that isn't connected is simply lost. */
+    private fun sendSignal(kind: String, fields: Map<String, Any?> = emptyMap()): Boolean {
+        val pairing = live ?: return false
+        val ws = socket ?: return false
+        if (openedAt == 0L) return false
+        val data = runCatching { IslandCrypto.encryptSignal(pairing.keys.encKey, kind, fields, "pc") }.getOrNull() ?: return false
+        return ws.send(MiniJson.write(mapOf("type" to "signal", "to" to "pc", "data" to data)))
+    }
+
+    private fun onSignalFrame(text: String) {
+        val pairing = live ?: return
+        val data = runCatching { MiniJson.parse(text).asMap()["data"] as? String }.getOrNull() ?: return
+        val s = runCatching { IslandCrypto.decryptSignal(pairing.keys.encKey, data, "phone") }.getOrNull() ?: return
+        if (!signalSeen.add(s.n)) return                          // the relay replaying a signal
+        when (s.kind) {
+            "received" -> (s.body["id"] as? String)?.let { markDelivered(setOf(it)) }
+            "status-request" -> sendStatus()
+            "ring" -> startRinging()
+            "ring-stop" -> stopRinging()
+        }
+    }
+
+    // ── delivery of what this phone sent ──────────────────────────────────────
+    private fun markDelivered(msgIds: Set<String>) {
+        val history = Stores.history(this)
+        var changed = false
+        for (e in history.all()) {
+            if (e.sent && e.status == "sent" && e.msgId in msgIds) {
+                history.update(e.id) { it.copy(status = "delivered") }
+                changed = true
+            }
+        }
+        if (changed) listener?.invoke()
+    }
+
+    /**
+     * Fallback for a missed "received" signal: a sent item that is no longer in the PC's inbox was picked up
+     * (the PC deletes it once saved). After ~a day the relay drops unclaimed items itself, so those say expired.
+     */
+    private fun checkDelivered() {
+        val pending = Stores.history(this).all().filter { it.sent && it.status == "sent" && it.msgId != null }
+        if (pending.isEmpty()) return
+        val pairing = pairs.load() ?: return
+        val waiting = try { pairing.relay().inbox("pc").map { it.id }.toSet() } catch (e: Exception) { return }
+        val now = System.currentTimeMillis()
+        val history = Stores.history(this)
+        for (e in pending) {
+            if (e.msgId in waiting) continue
+            history.update(e.id) { it.copy(status = if (now - e.at > 23L * 3600_000L) "expired" else "delivered") }
+        }
+        listener?.invoke()
+    }
+
+    // ── Ring my phone ─────────────────────────────────────────────────────────
+    private var ringing = false
+    private var ringtone: Ringtone? = null
+    private var ringStop: Job? = null
+    private var savedAlarmVolume = -1
+
+    private fun vibrator(): Vibrator =
+        if (Build.VERSION.SDK_INT >= 31) getSystemService(VibratorManager::class.java).defaultVibrator
+        else getSystemService(Vibrator::class.java)
+
+    /** Alarm sound at full alarm volume (so it rings on silent too) plus vibration, for up to a minute. */
+    @Synchronized
+    private fun startRinging() {
+        if (!ringing) {
+            ringing = true
+            val am = getSystemService(AudioManager::class.java)
+            savedAlarmVolume = runCatching { am.getStreamVolume(AudioManager.STREAM_ALARM) }.getOrDefault(-1)
+            runCatching { am.setStreamVolume(AudioManager.STREAM_ALARM, am.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0) }
+            val alarm = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+            ringtone = runCatching {
+                val uri = RingtoneManager.getActualDefaultRingtoneUri(this, RingtoneManager.TYPE_ALARM)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                RingtoneManager.getRingtone(this, uri)?.apply {
+                    audioAttributes = alarm
+                    isLooping = true
+                    play()
+                }
+            }.getOrNull()
+            runCatching {
+                val pattern = VibrationEffect.createWaveform(longArrayOf(0, 800, 600), 0)
+                if (Build.VERSION.SDK_INT >= 33) {
+                    vibrator().vibrate(pattern, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_ALARM))
+                } else {
+                    @Suppress("DEPRECATION") vibrator().vibrate(pattern, alarm)
+                }
+            }
+            val stop = Notices.serviceAction(this, ACTION_STOP_RING, "ring", 7)
+            Notices.nm(this).notify(Notices.ID_RING, Notification.Builder(this, Notices.CH_RING)
+                .setSmallIcon(R.drawable.ic_stat_island)
+                .setContentTitle("Your PC is ringing this phone")
+                .setContentText("Tap to stop")
+                .setContentIntent(stop)
+                .setDeleteIntent(stop)
+                .addAction(Notification.Action.Builder(null, "Stop", stop).build())
+                .setCategory(Notification.CATEGORY_ALARM)
+                .setOngoing(true)
+                .build())
+        }
+        sendSignal("ring-state", mapOf("ringing" to true))
+        ringStop?.cancel()
+        ringStop = scope.launch { delay(60_000L); stopRinging() }
+    }
+
+    @Synchronized
+    private fun stopRinging() {
+        ringStop?.cancel()
+        ringStop = null
+        if (!ringing) return
+        ringing = false
+        runCatching { ringtone?.stop() }
+        ringtone = null
+        runCatching { vibrator().cancel() }
+        if (savedAlarmVolume >= 0) {
+            runCatching { getSystemService(AudioManager::class.java).setStreamVolume(AudioManager.STREAM_ALARM, savedAlarmVolume, 0) }
+        }
+        savedAlarmVolume = -1
+        Notices.nm(this).cancel(Notices.ID_RING)
+        sendSignal("ring-state", mapOf("ringing" to false))
+    }
+
+    // ── keep the CPU and Wi-Fi up while something is moving ───────────────────
+    @Synchronized
+    private fun holdAwake(on: Boolean) {
+        if (on) {
+            if (busy.getAndIncrement() == 0) {
+                wakeLock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Island:transfer")
+                    .apply { acquire(6 * 3600_000L) }
+                @Suppress("DEPRECATION")
+                wifiLock = getSystemService(WifiManager::class.java)
+                    .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "Island:transfer").apply { acquire() }
+            }
+        } else if (busy.decrementAndGet() == 0) {
+            runCatching { wakeLock?.release() }
+            runCatching { wifiLock?.release() }
+            wakeLock = null
+            wifiLock = null
+        }
+    }
+}
+
+fun formatBytes(n: Long): String {
+    if (n < 1024) return "$n B"
+    val units = arrayOf("KB", "MB", "GB", "TB")
+    var v = n / 1024.0
+    var i = 0
+    while (v >= 1024 && i < units.size - 1) { v /= 1024; i++ }
+    return if (v < 10) "%.1f %s".format(v, units[i]) else "%.0f %s".format(v, units[i])
+}
+
+/**
+ * How one incoming file is shown: the small card when the home screen (or Island) is on screen, otherwise a
+ * heads-up notification. Both offer Pause and Decline; doing nothing accepts.
+ */
+class ReceiveUi(
+    private val service: IslandService,
+    private val id: String,
+    private val name: String,
+    private val meta: IslandCrypto.Meta,
+    private val notifId: Int,
+    private val control: TransferControl,
+) {
+    private val nm = Notices.nm(service)
+    private val sizeText = formatBytes(meta.size)
+    private val useCard = Prefs(service).popupOnHome && HomeScreen.showCardNow(service)
+    private val card = if (useCard) PopupCard(service, { if (control.paused) control.resume() else control.pause() }, { control.cancel() }) else null
+    private var fraction = 0f
+    private var lastPost = 0L
+    private val title = if (meta.kind == "text") "Text from your PC" else "From your PC"
+
+    fun start() {
+        card?.show(title, name, "$sizeText · receiving")
+        post(alert = card == null)
+    }
+
+    fun progress(done: Int, total: Int) {
+        fraction = if (total > 0) done.toFloat() / total else 1f
+        val now = System.currentTimeMillis()
+        if (now - lastPost > 400 || done == total) { lastPost = now; refresh() }
+    }
+
+    fun refresh() {
+        val pct = (fraction * 100).toInt()
+        card?.update(if (control.paused) "$sizeText · paused" else "$sizeText · receiving $pct%", fraction, control.paused)
+        post(alert = false)
+    }
+
+    private fun post(alert: Boolean) {
+        // With the card on screen the notification stays quiet (it only carries the same controls).
+        val b = Notification.Builder(service, if (card != null) Notices.CH_ACTIVITY else Notices.CH_INCOMING)
+            .setSmallIcon(R.drawable.ic_stat_island)
+            .setContentTitle("$title · $name")
+            .setContentText(if (control.paused) "$sizeText · paused" else "$sizeText · receiving ${(fraction * 100).toInt()}%")
+            .setProgress(1000, (fraction * 1000).toInt(), false)
+            .setOngoing(true)
+            .setOnlyAlertOnce(!alert)
+            .setCategory(Notification.CATEGORY_PROGRESS)
+            .addAction(Notification.Action.Builder(null, if (control.paused) "Resume" else "Pause",
+                Notices.serviceAction(service, if (control.paused) IslandService.ACTION_RESUME else IslandService.ACTION_PAUSE, id, notifId * 10 + 1)).build())
+            .addAction(Notification.Action.Builder(null, "Decline",
+                Notices.serviceAction(service, IslandService.ACTION_DECLINE, id, notifId * 10 + 2)).build())
+        nm.notify(notifId, b.build())
+    }
+
+    fun saved(where: String, uri: Uri, mime: String) {
+        card?.finish("$sizeText · saved to $where ✓", 2500)
+        val open = PendingIntent.getActivity(service, notifId, OpenActivity.intent(service, uri, mime, name),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        nm.notify(notifId, Notification.Builder(service, Notices.CH_ACTIVITY)
+            .setSmallIcon(R.drawable.ic_stat_island)
+            .setContentTitle("Saved $name")
+            .setContentText("to $where · $sizeText")
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setTimeoutAfter(60_000)
+            .build())
+    }
+
+    fun text(text: String) {
+        // On the clipboard right away, ready to paste (writing it is allowed from the background).
+        val copied = runCatching {
+            service.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("From your PC", text))
+        }.isSuccess
+        card?.finish(if (copied) "Copied · ready to paste" else "Received", 6000)
+        val isUrl = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE).matches(text.trim())
+        val b = Notification.Builder(service, Notices.CH_ACTIVITY)
+            .setSmallIcon(R.drawable.ic_stat_island)
+            .setContentTitle(if (copied) "Text from your PC · copied" else "Text from your PC")
+            .setContentText(text.take(200))
+            .setStyle(Notification.BigTextStyle().bigText(text.take(2000)))
+            .setAutoCancel(true)
+            .addAction(Notification.Action.Builder(null, "Copy", Notices.serviceAction(service, IslandService.ACTION_COPY, id, notifId * 10 + 3)).build())
+        if (isUrl) {
+            val view = PendingIntent.getActivity(service, notifId * 10 + 4,
+                Intent(Intent.ACTION_VIEW, Uri.parse(text.trim())).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE)
+            b.addAction(Notification.Action.Builder(null, "Open", view).build())
+        }
+        nm.notify(notifId, b.build())
+    }
+
+    fun declined() {
+        card?.finish("Declined · not saved", 1500)
+        nm.cancel(notifId)
+    }
+
+    fun failed(message: String) {
+        card?.finish(message, 4000)
+        nm.notify(notifId, Notification.Builder(service, Notices.CH_ACTIVITY)
+            .setSmallIcon(R.drawable.ic_stat_island)
+            .setContentTitle("Couldn't receive $name")
+            .setContentText(message)
+            .setAutoCancel(true)
+            .setTimeoutAfter(30_000)
+            .build())
+    }
+}

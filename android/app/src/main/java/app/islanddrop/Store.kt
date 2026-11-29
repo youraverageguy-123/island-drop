@@ -1,0 +1,199 @@
+package app.islanddrop
+
+import android.content.Context
+import android.net.Uri
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import app.islanddrop.core.IslandCrypto
+import app.islanddrop.core.Relay
+import app.islanddrop.core.SeenList
+import java.io.File
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/** The pairing (relay URL, pair id, secret), encrypted with a non-exportable Android Keystore key. */
+class PairStore(context: Context) {
+    data class Pairing(val base: String, val pairId: String, val secret: String) {
+        val keys: IslandCrypto.Keys by lazy { IslandCrypto.derive(secret) }
+        fun relay() = Relay(base, pairId, keys.authToken)
+    }
+
+    private val prefs = context.getSharedPreferences("pair", Context.MODE_PRIVATE)
+    private val alias = "island-pair"
+
+    private fun key(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getEntry(alias, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        gen.init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build())
+        return gen.generateKey()
+    }
+
+    fun load(): Pairing? {
+        val blob = prefs.getString("blob", null) ?: return null
+        return runCatching {
+            val raw = IslandCrypto.unb64u(blob)
+            val c = Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, raw.copyOfRange(0, 12)))
+            val lines = String(c.doFinal(raw, 12, raw.size - 12), Charsets.UTF_8).split('\n')
+            if (lines.size < 4 || lines[0] != "IDP1") null else Pairing(lines[1], lines[2], lines[3])
+        }.getOrNull()
+    }
+
+    fun save(p: Pairing) {
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, key())
+        val ct = c.doFinal("IDP1\n${p.base}\n${p.pairId}\n${p.secret}\n".toByteArray(Charsets.UTF_8))
+        prefs.edit().putString("blob", IslandCrypto.b64u(c.iv + ct)).apply()
+    }
+
+    fun clear() = prefs.edit().clear().apply()
+}
+
+/** User settings. */
+class Prefs(context: Context) {
+    private val p = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+    /** Receive files from the PC without asking (Pause / Decline still offered). */
+    var autoAccept: Boolean
+        get() = p.getBoolean("autoAccept", true)
+        set(v) = p.edit().putBoolean("autoAccept", v).apply()
+
+    /** Show the small card over the home screen (needs "Display over other apps" + "Usage access"). */
+    var popupOnHome: Boolean
+        get() = p.getBoolean("popupOnHome", true)
+        set(v) = p.edit().putBoolean("popupOnHome", v).apply()
+
+    /** A folder picked with the system picker (SAF tree URI); null = Downloads/Island. */
+    var saveTree: Uri?
+        get() = p.getString("saveTree", null)?.let(Uri::parse)
+        set(v) = p.edit().putString("saveTree", v?.toString()).apply()
+
+    // Interrupted receives, to resume where they stopped: id -> "uri|partsDone".
+    fun resumeOf(id: String): Pair<Uri, Int>? {
+        val v = p.getString("resume:$id", null) ?: return null
+        val bar = v.lastIndexOf('|')
+        return if (bar < 0) null else Uri.parse(v.substring(0, bar)) to (v.substring(bar + 1).toIntOrNull() ?: return null)
+    }
+
+    fun setResume(id: String, uri: Uri, partsDone: Int) = p.edit().putString("resume:$id", "$uri|$partsDone").apply()
+    fun clearResume(id: String) = p.edit().remove("resume:$id").apply()
+    fun allResumeIds(): List<String> = p.all.keys.filter { it.startsWith("resume:") }.map { it.removePrefix("resume:") }
+}
+
+/**
+ * What arrived from the PC and what this phone sent to it, newest first. Kept in Island's private storage;
+ * removing an entry never touches the file itself.
+ */
+class ReceivedHistory(private val file: File) {
+    /**
+     * dir: "in" (from the PC) or "out" (sent to the PC). For "out", status is sending → sent (on the relay,
+     * waiting for the PC) → delivered (the PC took it), or expired / failed / cancelled; msgId is the relay's id.
+     */
+    data class Entry(
+        val id: String, val name: String, val size: Long, val mime: String, val at: Long,
+        val uri: Uri?, val where: String?, val text: String?,
+        val dir: String = "in", val status: String? = null, val msgId: String? = null,
+    ) {
+        val isText get() = text != null
+        val sent get() = dir == "out"
+    }
+
+    @Synchronized
+    fun update(id: String, change: (Entry) -> Entry) {
+        val list = load()
+        val i = list.indexOfFirst { it.id == id }
+        if (i >= 0) { list[i] = change(list[i]); save(list) }
+    }
+
+    private var cache: MutableList<Entry>? = null
+
+    @Synchronized
+    fun all(): List<Entry> = load().toList()
+
+    @Synchronized
+    fun add(e: Entry) {
+        val list = load()
+        list.removeAll { it.id == e.id }
+        list.add(0, e)
+        while (list.size > MAX) list.removeAt(list.size - 1)
+        save(list)
+    }
+
+    @Synchronized
+    fun remove(id: String) { val list = load(); if (list.removeAll { it.id == id }) save(list) }
+
+    @Synchronized
+    fun clear() = save(mutableListOf())
+
+    private fun load(): MutableList<Entry> {
+        cache?.let { return it }
+        val list = mutableListOf<Entry>()
+        runCatching {
+            if (file.exists()) {
+                val arr = org.json.JSONArray(file.readText())
+                for (i in 0 until minOf(arr.length(), MAX)) {
+                    val o = arr.getJSONObject(i)
+                    list.add(Entry(
+                        o.getString("id"), o.getString("name"), o.optLong("size"), o.optString("mime"), o.optLong("at"),
+                        o.optString("uri").takeIf { it.isNotEmpty() }?.let(Uri::parse),
+                        o.optString("where").takeIf { it.isNotEmpty() },
+                        if (o.has("text")) o.getString("text") else null,
+                        o.optString("dir").ifEmpty { "in" },
+                        o.optString("status").takeIf { it.isNotEmpty() },
+                        o.optString("msgId").takeIf { it.isNotEmpty() }))
+                }
+            }
+        }
+        cache = list
+        return list
+    }
+
+    private fun save(list: MutableList<Entry>) {
+        cache = list
+        val arr = org.json.JSONArray()
+        for (e in list) arr.put(org.json.JSONObject().apply {
+            put("id", e.id); put("name", e.name); put("size", e.size); put("mime", e.mime); put("at", e.at)
+            e.uri?.let { put("uri", it.toString()) }
+            e.where?.let { put("where", it) }
+            e.text?.let { put("text", it) }
+            if (e.sent) put("dir", "out")
+            e.status?.let { put("status", it) }
+            e.msgId?.let { put("msgId", it) }
+        })
+        // Written whole to a temp file and renamed, so a crash mid-write never loses the list.
+        runCatching {
+            val tmp = File(file.parentFile, file.name + ".tmp")
+            tmp.writeText(arr.toString())
+            if (!tmp.renameTo(file)) { file.delete(); tmp.renameTo(file) }
+        }
+    }
+
+    companion object {
+        const val MAX = 300
+        const val TEXT_MAX = 65_536      // characters of a received text kept in the list
+    }
+}
+
+object Stores {
+    @Volatile private var historyList: ReceivedHistory? = null
+
+    fun history(context: Context): ReceivedHistory = historyList ?: synchronized(this) {
+        historyList ?: ReceivedHistory(File(context.applicationContext.filesDir, "history.json")).also { historyList = it }
+    }
+
+    // One instance per process: each SeenList caches the file and rewrites it whole on add(), so separate
+    // instances would overwrite each other's entries (and make those messages replayable).
+    @Volatile private var seenList: SeenList? = null
+
+    fun seen(context: Context): SeenList = seenList ?: synchronized(this) {
+        seenList ?: SeenList(File(context.applicationContext.filesDir, "seen.txt")).also { seenList = it }
+    }
+}
