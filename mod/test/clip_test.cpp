@@ -1,5 +1,6 @@
 // Unit tests for the mod's clipboard payload builders. run.mjs extracts the block between
 // "==ClipCore begin/end==" into build/clip_core.inc and runs this. Prints "ok ..." / "FAIL ..." per check.
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -55,6 +56,80 @@ int main() {
               "jpg / png / webp count as images, any case");
         Check(!IsPastableImage(L"report.pdf") && !IsPastableImage(L"C:\\pics.png\\notes") && !IsPastableImage(L"png"),
               "a PDF, a folder named .png, or no extension don't");
+    }
+    {
+        const auto id = [](ClipItem& x) -> ClipItem& { return x; };
+        std::vector<ClipItem> list;
+        const auto text = [](uint64_t n, const wchar_t* t, int64_t at) {
+            ClipItem it;
+            it.id = n;
+            it.text = t;
+            it.at = at;
+            return it;
+        };
+        ClipAdd(&list, text(1, L"freeze", 100), 3, id);
+        ClipAdd(&list, text(2, L"hello", 200), 3, id);
+        Check(list.size() == 2 && list[0].id == 2 && list[1].id == 1, "the newest copy comes first");
+        list[1].sent = true;
+        ClipAdd(&list, text(3, L"freeze", 300), 3, id);
+        Check(list.size() == 2 && list[0].id == 1 && list[0].at == 300 && list[0].sent,
+              "copying the same text again moves its entry to the front (and keeps it marked sent)");
+        ClipItem img;
+        img.id = 4;
+        img.kind = ClipKind::Image;
+        img.hash = 77;
+        img.at = 400;
+        img.paths = {L"C:\\s\\Image 1.png", L"C:\\s\\thumbs\\Image 1.png"};
+        ClipAdd(&list, img, 3, id);
+        ClipItem again = img;
+        again.id = 5;
+        again.paths = {L"C:\\s\\Image 2.png", L"C:\\s\\thumbs\\Image 2.png"};
+        const auto dup = ClipAdd(&list, again, 3, id);
+        Check(list.size() == 3 && list[0].id == 4 && dup.size() == 2 && dup[0] == L"C:\\s\\Image 2.png",
+              "the same picture again keeps the first entry, and the new copy's files are given back to delete");
+        const auto over = ClipAdd(&list, text(6, L"x", 500), 2, id);
+        Check(list.size() == 2 && list[0].id == 6 && list[1].id == 4 && over.empty(),
+              "over the cap the oldest entries go (a text owns no files)");
+        const auto pruned = ClipPrune(&list, 450, id);
+        Check(list.size() == 1 && list[0].id == 6 && pruned.size() == 2, "entries from before today go, with their files");
+        ClipItem f1, f2;
+        f1.kind = f2.kind = ClipKind::Files;
+        f1.paths = {L"C:\\A\\Notes.zip"};
+        f2.paths = {L"c:\\a\\notes.ZIP"};
+        Check(SameContent(f1, f2) && OwnedFiles(f1).empty(), "the same files, whatever their case; copied files are never deleted");
+    }
+    {
+        Check(ClipPreview(L"  line one\r\n\tline   two  ", 40) == L"line one line two", "a preview is one line");
+        Check(ClipPreview(L"abcdefgh", 4) == L"abcd\u2026" && ClipPreview(L"abcd", 4) == L"abcd", "long text is cut with an ellipsis");
+        Check(ClipAgo(1000, 990) == L"now" && ClipAgo(1000, 700) == L"5m" && ClipAgo(10000, 2000) == L"2h",
+              "how long ago: now, minutes, hours");
+    }
+    {
+        std::vector<ClipItem> items(2);
+        items[0].id = 9;
+        items[0].text = L"caf\u00e9 \u2603";
+        items[0].app = L"Notepad";
+        items[0].at = 1765000000;
+        items[0].sent = true;
+        items[1].kind = ClipKind::Files;
+        items[1].paths = {L"C:\\a.txt", L"D:\\b c.pdf"};
+        items[1].hash = 0x1122334455667788ull;
+        const auto bytes = ClipSerialize(items);
+        std::vector<ClipItem> back;
+        Check(ClipParse(bytes, &back) && back.size() == 2 && back[0].text == items[0].text && back[0].app == L"Notepad" &&
+                  back[0].at == 1765000000 && back[0].sent && back[0].id == 9 && back[1].kind == ClipKind::Files &&
+                  back[1].paths == items[1].paths && back[1].hash == 0x1122334455667788ull && !back[1].sent,
+              "the saved list reads back the same");
+        std::vector<ClipItem> none;
+        auto cut = bytes;
+        cut.pop_back();
+        auto extra = bytes;
+        extra.push_back(0);
+        auto bad = bytes;
+        bad[9] = 7;  // the first entry's kind
+        Check(!ClipParse(cut, &none) && !ClipParse(extra, &none) && !ClipParse(bad, &none) &&
+                  !ClipParse({'D', 'I', 'C'}, &none) && none.empty(),
+              "a cut, padded or damaged file reads as nothing");
     }
     printf(failures ? "%d FAILED\n" : "all clip checks passed\n", failures);
     return failures ? 1 : 0;

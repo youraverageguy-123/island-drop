@@ -252,6 +252,161 @@ console.log("clipboard payloads");
   check(/all clip checks passed/.test(out), "the clipboard payload test ran to the end");
 }
 
+// 4d. The sky: sun, moon, conditions and CPCB air quality maths, then the weather parsers on saved real answers.
+console.log("sky and weather");
+{
+  const block = (name) => {
+    const r = new RegExp(`// ==${name} begin==[\\s\\S]*?// ==${name} end==`).exec(mod);
+    if (!r) throw new Error(`${name} block not found in the mod`);
+    return r[0];
+  };
+  const struct = (name) => {
+    const at = mod.indexOf(`struct ${name} {`);
+    if (at < 0) throw new Error(`struct ${name} not found in the mod`);
+    const end = /\r?\n\};\r?\n/g;
+    end.lastIndex = at;
+    return mod.slice(at, end.exec(mod).index) + "\n};\n";
+  };
+  writeFileSync(join(here, "build", "sky_core.inc"), block("SkyCore"));
+  writeFileSync(join(here, "build", "sky_art.inc"), block("SkyArt"));
+  writeFileSync(join(here, "build", "sky_ui.inc"), block("SkyUI"));
+  writeFileSync(join(here, "build", "transfer_core.inc"), block("TransferCore"));
+  writeFileSync(join(here, "build", "transfer_ui.inc"), block("TransferUI"));
+  writeFileSync(join(here, "build", "weather_structs.inc"), struct("WeatherSnapshot") + struct("AirQualitySnapshot"));
+  const wd = mod.indexOf("namespace WeatherData {");
+  const wdEnd = mod.indexOf("}  // namespace WeatherData");
+  if (wd < 0 || wdEnd < 0) throw new Error("namespace WeatherData not found in the mod");
+  writeFileSync(join(here, "build", "weather_data.inc"), mod.slice(wd, wdEnd) + "}\n");
+  const cc = join(compiler, "bin", "clang++.exe");
+  const runTests = (src, exeName, extra, args, done) => {
+    const exe = join(here, "build", exeName);
+    execFileSync(cc, ["-target", "x86_64-w64-mingw32", "-std=c++23", "-O1", "-static", "-Wall", "-Wextra",
+      "-Wno-unused-function", ...extra, join(here, src), "-o", exe], { stdio: "inherit", cwd: here });
+    let out;
+    try { out = execFileSync(exe, args, { encoding: "utf8" }); } catch (e) { out = String(e.stdout || ""); }
+    for (const line of out.split("\n").map((l) => l.trim()).filter((l) => /^(ok|FAIL) /.test(l))) {
+      check(line.startsWith("ok "), line.replace(/^(ok|FAIL) /, ""));
+    }
+    check(done.test(out), `${src} ran to the end`);
+  };
+  runTests("sky_test.cpp", "sky_test.exe", [], [], /all sky checks passed/);
+  runTests("transfer_test.cpp", "transfer_test.exe", [], [], /all transfer checks passed/);
+  runTests("weather_test.cpp", "weather_test.exe", ["-DUNICODE", "-D_UNICODE", "-D_WIN32_WINNT=0x0A00"],
+    [join(here, "fixtures")], /all weather checks passed/);
+  // The contact sheet of every scene (look at it after changing SkyArt): build/sky_gallery.png
+  const gallery = join(here, "build", "sky_gallery.exe");
+  execFileSync(cc, ["-target", "x86_64-w64-mingw32", "-std=c++23", "-O1", "-static", "-municode", "-Wall", "-Wextra",
+    join(here, "sky_gallery.cpp"), "-o", gallery, "-ld2d1", "-ldwrite", "-lwindowscodecs", "-lole32"], { stdio: "inherit", cwd: here });
+  const g = execFileSync(gallery, [join(here, "build", "sky_gallery.png")], { encoding: "utf8" });
+  check(/draw 0x00000000 save 0x00000000/.test(g), "every sky scene draws without a Direct2D error (build/sky_gallery.png)");
+  // The weather and air quality cards with sample views: build/card_gallery.png
+  const cards = join(here, "build", "card_gallery.exe");
+  execFileSync(cc, ["-target", "x86_64-w64-mingw32", "-std=c++23", "-O1", "-static", "-municode", "-Wall", "-Wextra",
+    join(here, "card_gallery.cpp"), "-o", cards, "-ld2d1", "-ldwrite", "-lwindowscodecs", "-lole32"], { stdio: "inherit", cwd: here });
+  const cg = execFileSync(cards, [join(here, "build", "card_gallery.png")], { encoding: "utf8" });
+  check(/draw 0x00000000 save 0x00000000/.test(cg), "the weather and air quality cards draw without a Direct2D error (build/card_gallery.png)");
+  // The Transfers card in every layout, the posters and the collapsed rings: build/transfer_gallery.png
+  const tg = join(here, "build", "transfer_gallery.exe");
+  execFileSync(cc, ["-target", "x86_64-w64-mingw32", "-std=c++23", "-O1", "-static", "-municode", "-Wall", "-Wextra",
+    join(here, "transfer_gallery.cpp"), "-o", tg, "-ld2d1", "-ldwrite", "-lwindowscodecs", "-lole32", "-lshell32", "-luuid", "-lgdi32"],
+    { stdio: "inherit", cwd: here });
+  const tgo = execFileSync(tg, [join(here, "build", "transfer_gallery.png")], { encoding: "utf8" });
+  check(/draw 0x00000000 save 0x00000000/.test(tgo), "every Transfers layout draws without a Direct2D error (build/transfer_gallery.png)");
+  // Privacy: the Transfers code never logs (it sees file names, paths and window titles), apart from fixed strings.
+  {
+    const quiet = ["TransferCore", "TransferUI", "TrafficCollect", "TransferPause"].every((b) => !/Wh_Log\s*\(/.test(block(b)));
+    check(quiet, "the Transfers blocks never call Wh_Log");
+    const logs = mod.split(/\r?\n/).filter((l) => /Wh_Log\s*\(\s*L"Transfers/.test(l));
+    check(logs.every((l) => /Wh_Log\s*\(\s*L"[^"%]*"\s*\)/.test(l)), "Transfers log lines are fixed text (no paths, titles or URLs)");
+  }
+  // The real collector on this PC for a few seconds: it starts, every tick returns, and it shuts down cleanly.
+  writeFileSync(join(here, "build", "traffic_collect.inc"), block("TrafficCollect"));
+  const probe = join(here, "build", "transfer_probe.exe");
+  execFileSync(cc, ["-target", "x86_64-w64-mingw32", "-std=c++23", "-O1", "-static", "-municode", "-Wall", "-Wextra",
+    "-Wno-unused-function", "-DUNICODE", "-D_UNICODE", "-DWINVER=0x0A00", "-D_WIN32_WINNT=0x0A00", "-DNTDDI_VERSION=0x0A000008",
+    join(here, "transfer_probe.cpp"), "-o", probe, "-lole32", "-loleaut32", "-luuid", "-liphlpapi", "-lversion", "-lshell32",
+    "-lruntimeobject", "-lpropsys"], { stdio: "inherit", cwd: here });
+  const po = execFileSync(probe, ["4"], { encoding: "utf8", timeout: 60000 });
+  check(/\[ 3\] tick \d+ ms\s+supported=1/.test(po), "the Transfers collector reads per-app byte counters on this PC");
+  check(/^shutdown ok/m.test(po), "the Transfers collector shuts down cleanly");
+  // The history of finished downloads in transfers.dat: loaded newest first, missing files spotted, bad lines dropped,
+  // written back on shutdown; not kept with the setting off; gone after Clear.
+  {
+    const store = join(here, "build", "history_test.dat");
+    const wall = Math.floor(Date.now() / 1000) + 11644473600;   // seconds since 1601
+    const real = join(here, "build", "transfer_probe.exe");
+    const fixture = () => writeFileSync(store, [
+      "island-transfers 1",
+      `done ${wall - 3600} 1048576 0 0 Missing archive.zip\t${join(here, "build", "no-such-file.zip")}\tFree Download Manager\t\t`,
+      `done ${wall - 60} 2700000 0 0 transfer_probe.exe\t${real}\tBrave\tC:\\Program Files\\BraveSoftware\\brave.exe\t`,
+      `done ${wall - 2 * 86400} 89600000000 1091500 1 Cyberpunk 2077\t\tSteam\t\t`,
+      `done ${wall - 120} 5 0 0 From a share\t\\\\server\\share\\x.zip\tChrome\t\t`,
+      `done ${wall - 40 * 86400} 5 0 0 Too old.iso\t${real}\tChrome\t\t`,
+      "done 12 oops",
+      "",
+    ].join("\n"), "utf8");
+    const doneLines = () => readFileSync(store, "utf8").split(/\r?\n/).filter((l) => l.startsWith("done "));
+    fixture();
+    const h1 = execFileSync(probe, ["2", store], { encoding: "utf8", timeout: 60000 });
+    const rows = h1.split(/\r?\n/).filter((l) => /^\s+H /.test(l));
+    check(/^history 3$/m.test(h1), "the history loads the three good entries (a share, a 40-day-old one and a broken line are dropped)");
+    check(rows.length === 3 && /transfer_probe\.exe/.test(rows[0]) && /Missing archive/.test(rows[1]) && /Cyberpunk/.test(rows[2]),
+      "the history is newest first");
+    check(/missing=0/.test(rows[0] || "") && /missing=1/.test(rows[1] || ""), "a file that is no longer there is marked missing");
+    check(/game=1 app=1091500/.test(rows[2] || ""), "a game keeps its Steam app id");
+    check(doneLines().length === 3, "the history is written back on shutdown");
+    execFileSync(probe, ["2", store, "nohistory"], { encoding: "utf8", timeout: 60000 });
+    check(doneLines().length === 0, "with \"Remember finished downloads\" off the saved list is deleted");
+    fixture();
+    const h3 = execFileSync(probe, ["2", store, "clear"], { encoding: "utf8", timeout: 60000 });
+    check(/^history 0$/m.test(h3) && doneLines().length === 0, "Clear forgets the history, on disk too");
+  }
+  // Pausing without freezing, against a real fast flow. A job's speed limit doesn't apply to loopback, so the server
+  // runs in WSL; without WSL (Ubuntu) this part is skipped.
+  {
+    const q = (args) => { try { return execFileSync("wsl.exe", args, { encoding: "utf16le", timeout: 60000 }); } catch { return ""; } };
+    const hasUbuntu = /Ubuntu/.test(q(["-l", "-q"]).replace(/\0/g, ""));
+    const ip = hasUbuntu ? String(execFileSync("wsl.exe", ["-d", "Ubuntu", "--", "sh", "-c", "hostname -I"], { encoding: "utf8", timeout: 60000 }))
+      .trim().split(/\s+/)[0] : "";
+    if (!ip) {
+      console.log("  skip pause test (needs WSL with Ubuntu)");
+    } else {
+      writeFileSync(join(here, "build", "transfer_pause.inc"), block("TransferPause"));
+      const fc = join(here, "build", "flow_client.exe");
+      execFileSync(cc, ["-target", "x86_64-w64-mingw32", "-O1", "-static", "-Wall", join(here, "flow_client.cpp"), "-o", fc, "-lws2_32"],
+        { stdio: "inherit", cwd: here });
+      const pt = join(here, "build", "pause_test.exe");
+      execFileSync(cc, ["-target", "x86_64-w64-mingw32", "-std=c++23", "-O1", "-static", "-municode", "-Wall", "-Wextra",
+        "-Wno-unused-function", "-DUNICODE", "-D_UNICODE", "-DWINVER=0x0A00", "-D_WIN32_WINNT=0x0A00", "-DNTDDI_VERSION=0x0A000008",
+        join(here, "pause_test.cpp"), "-o", pt, "-lole32", "-loleaut32", "-luuid", "-liphlpapi", "-lversion", "-lshell32", "-lws2_32",
+        "-lruntimeobject", "-lpropsys"], { stdio: "inherit", cwd: here });
+      const script = String(execFileSync("wsl.exe", ["-d", "Ubuntu", "--", "wslpath", "-a", join(here, "flow.py").replace(/\\/g, "/")],
+        { encoding: "utf8", timeout: 60000 })).trim();
+      const ports = [55000 + Math.floor(Math.random() * 4000)];
+      ports.push(ports[0] + 1);
+      const servers = ports.map((p) => {
+        const s = spawn("wsl.exe", ["-d", "Ubuntu", "--", "python3", script, "serve", String(p), "150"], { stdio: ["ignore", "pipe", "pipe"] });
+        s.ready = new Promise((r) => { s.stdout.on("data", (d) => { if (/listening/.test(String(d))) r(true); }); setTimeout(() => r(false), 30000); });
+        return s;
+      });
+      const up = (await Promise.all(servers.map((s) => s.ready))).every(Boolean);
+      check(up, "the WSL flow servers listen");
+      if (up) {
+        let out;
+        try { out = execFileSync(pt, [fc, ip, String(ports[0]), String(ports[1])], { encoding: "utf8", timeout: 180000, cwd: here }); }
+        catch (e) { out = String(e.stdout || ""); }
+        for (const line of out.split(/\r?\n/)) {
+          const m = /^(ok  |FAIL) (.*)$/.exec(line);
+          if (m) check(m[1] === "ok  ", m[2]);
+          else if (/^\s+\S/.test(line)) console.log(`       ${line.trim()}`);
+        }
+        check(/all pause checks passed/.test(out), "pause_test ran to the end");
+      }
+      for (const s of servers) s.kill();
+    }
+  }
+}
+
 // 5. A hostile / flaky relay (a local mock speaking the same API).
 console.log("mock relay");
 {

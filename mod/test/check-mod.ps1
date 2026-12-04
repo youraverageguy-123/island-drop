@@ -10,6 +10,14 @@ $flags = ((Get-Content $flagsFile) -join ' ') -split '\s+' | Where-Object { $_ }
 $i = [array]::IndexOf($flags, "-include")
 if ($i -ge 0) { $flags[$i + 1] = $api }
 $out = & $cc @flags -fsyntax-only $mod 2>&1 | Out-String
+# Windhawk also builds the mod for 32-bit processes, where callbacks must be stdcall (a lambda can't be): check that too.
+$t = [array]::IndexOf($flags, "x86_64-w64-mingw32")
+if ($t -ge 0) {
+    $flags32 = @($flags)
+    $flags32[$t] = "i686-w64-mingw32"
+    $out32 = & $cc @flags32 -fsyntax-only $mod 2>&1 | Out-String
+    $out += ($out32 -replace "(?m)^(.*(warning|error):)", "[32-bit] `$1")
+}
 $warnings = ([regex]::Matches($out, "warning:")).Count
 $errors = ([regex]::Matches($out, "error:")).Count
 ($out -split "`n" | Select-String "warning:|error:" | Select-Object -First 30) | ForEach-Object { $_.Line }
