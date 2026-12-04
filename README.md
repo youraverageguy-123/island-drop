@@ -51,20 +51,78 @@ Each feature also has its own picture in [`docs/previews/`](docs/previews/).
   tab (India, US or EU index, each pollutant, the last 24 hours) from Open-Meteo.
 - **Karaoke lyrics** that follow the singer's voice rather than only the line timings.
 
-## Setup
-1. **Relay** — follow [`relay/README.md`](relay/README.md) (`npm install`, `wrangler login`, `wrangler deploy`).
-2. **Mod** — in Windhawk: Explore → *Create a new mod*, replace the editor contents with
-   `mod/dynamic-island-for-windows.wh.cpp`, then *Compile mod* and enable it. Disable the original
-   "Dynamic Island for Windows" so only one island runs.
-3. In the fork's settings (Modules): turn on **Island Drop** and paste the relay URL.
-4. **Phone** — install the Android app from the
-   [latest release](https://github.com/youraverageguy-123/island-drop/releases/latest) (`Island.apk`; see
-   [`android/README.md`](android/README.md)). Then right-click the island → **Island Drop** → **Pair phone…**
-   and scan the code with **Scan pairing QR** in Island.
-   No app? Scan the code with the phone camera instead, open it in Chrome and tap **Install app** for the web
-   app; then under **Receiving** turn **Notifications** on.
-5. Where files land: on the PC, right-click the island → **Island Drop** → **Choose save folder…** (or
-   **Ask where to save each file**); on the phone, **Receiving** → **Save files to**.
+## Get it running
+
+Got this link from a friend? This fork is a complete island on its own, everything the original
+"Dynamic Island for Windows" does plus the features above. You don't add it on top of the original; you run it
+**instead** of the original.
+
+### 1. The island (5 minutes, no phone needed)
+1. Install [Windhawk](https://windhawk.net) (free) and open it.
+2. Open [`mod/dynamic-island-for-windows.wh.cpp`](mod/dynamic-island-for-windows.wh.cpp) here on GitHub, click
+   **Raw**, then press **Ctrl+A** and **Ctrl+C** to copy the whole file.
+3. In Windhawk, click **Create a new mod** (on the Explore page). Select everything in the editor (**Ctrl+A**),
+   paste (**Ctrl+V**), then click **Compile mod** and **Exit editing mode**. The island appears at the top of
+   the screen.
+4. **Already use the original Dynamic Island?** In Windhawk → **Installed mods**, switch the original
+   "Dynamic Island for Windows" **off** (keep it installed if you want to switch back later). With both on you
+   get two islands on top of each other. Settings don't carry over: set yours again under the fork's
+   **Details** → **Settings**.
+
+That's it for everything on the PC: media, lyrics, weather and air quality, Transfers, the Clipboard tab,
+Bluetooth and Galaxy Buds, mic mute. The steps below are only for sending files to and from an Android phone.
+
+### 2. A relay (once)
+Island Drop sends files through a small relay on Cloudflare's free plan. Files are end-to-end encrypted,
+so whoever runs the relay can't read them. Pick one:
+- **Use your friend's relay:** ask the person who sent you this link for their relay URL. Easiest, but you
+  share their free daily allowance (about 70 GB a day for everyone together).
+- **Run your own** (10 minutes, free, no card): install [Node.js](https://nodejs.org) (LTS), download this repo
+  (**Code** → **Download ZIP**, then unzip it), open PowerShell in the `relay` folder and run these one by one:
+  ```powershell
+  npm install
+  ```
+  ```powershell
+  npx wrangler login
+  ```
+  ```powershell
+  npx wrangler deploy
+  ```
+  `wrangler login` opens the browser to sign in to (or create) a free Cloudflare account. The last command
+  prints your relay URL, like `https://island-drop.<name>.workers.dev`. More in [`relay/README.md`](relay/README.md).
+
+### 3. Turn on Island Drop
+In Windhawk, open the fork's **Details** → **Settings**. Under **Modules**, turn on **Island Drop**, paste the
+relay URL into **Island Drop relay URL**, and click **Save settings**.
+
+### 4. The phone (Android 10 or later)
+1. On the phone, download `Island.apk` from the
+   [latest release](https://github.com/youraverageguy-123/island-drop/releases/latest) and open it. Allow
+   "Install unknown apps" when Android asks.
+2. On the PC, right-click the island → **Island Drop** → **Pair phone…**. In the Island app, tap
+   **Scan pairing QR** and scan the code.
+3. In the app under **Permissions**, allow all four (notifications, battery unrestricted, display over other
+   apps, usage access) so files still arrive while the phone sleeps. Details in
+   [`android/README.md`](android/README.md).
+
+Now share any file on the phone → **Island**, or drop a file on the **Send to phone** half of the island on
+the PC. Where files land: on the PC, right-click the island → **Island Drop** → **Choose save folder…**; on
+the phone, **Receiving** → **Save files to**.
+
+No app? Scan the pairing code with the phone camera instead, open it in Chrome and tap **Install app** for the
+web app, then under **Receiving** turn **Notifications** on.
+
+### Updating
+- **The island:** copy the new `mod/dynamic-island-for-windows.wh.cpp` the same way, open the fork's **Edit**
+  in Windhawk, paste over everything and **Compile mod** again. Your settings stay.
+- **The phone app** tells you when there's a new version.
+- **Your own relay:** download the repo again and run `npx wrangler deploy` in `relay`.
+
+### If something's off
+- **Compile failed:** the copy was cut short. Copy from the **Raw** page with Ctrl+A so you get the whole file.
+- **Two islands, or none:** check that exactly one of the original and the fork is switched on.
+- **Phone says it can't reach the relay:** check the URL in the settings (it starts with `https://`) and that
+  both devices are online.
 
 ## Tests
 ```powershell
