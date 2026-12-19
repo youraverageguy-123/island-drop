@@ -19,7 +19,8 @@ const grab = (re, what, src = mod) => {
   if (!m) throw new Error(`${what} not found in the mod`);
   return m[0];
 };
-const structs = grab(/struct LyricsWord \{[\s\S]*?\nstruct LyricsLine \{[\s\S]*?\n\};/, "LyricsWord/LyricsLine");
+const structs = grab(/struct LyricsWord \{[\s\S]*?\nstruct LyricsLine \{[\s\S]*?\n\};[\s\S]*?\ninline void RestoreJoinedWords[\s\S]*?\n\}\r?\n/, "LyricsWord/LyricsLine");
+const lrc = grab(/namespace LrcFormat \{[\s\S]*?\}  \/\/ namespace LrcFormat/, "LrcFormat");
 const parser = grab(/namespace LyricsFileYaml \{[\s\S]*?(?=\r?\nstd::vector<LyricsLine> ParsePlainLyrics)/, "ParseLyricsFile");
 const karaoke = grab(/namespace KaraokeTiming \{[\s\S]*?\}  \/\/ namespace KaraokeTiming/, "KaraokeTiming");
 const cacheSrc = grab(/namespace LyricsCache \{[\s\S]*?\}  \/\/ namespace LyricsCache/, "namespace LyricsCache");
@@ -33,7 +34,7 @@ const cache = [
   "}  // namespace LyricsCache",
 ].join("\n\n");
 mkdirSync(join(here, "build"), { recursive: true });
-writeFileSync(join(here, "build", "karaoke.inc"), [structs, parser, karaoke, cache].join("\n\n"));
+writeFileSync(join(here, "build", "karaoke.inc"), [structs, lrc, parser, karaoke, cache].join("\n\n"));
 
 const clang = join(compiler, "bin", "clang++.exe");
 const common = [

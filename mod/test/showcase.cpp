@@ -277,10 +277,11 @@ BluetoothListedDevice Buds() {
     x.noise = 1;
     x.noiseModes = 7;
     x.eq = 1;
-    x.eqValues = {0, 1, 2, 3, 4, 5};
-    x.eqNames = {L"Balanced", L"Bass boost", L"Smooth", L"Dynamic", L"Clear", L"Treble boost"};
+    x.eqValues = {0, 1, 2, 3, 4, 5, 7};
+    x.eqNames = {L"Balanced", L"Bass boost", L"Smooth", L"Dynamic", L"Clear", L"Treble boost", L"Custom"};  // as the buds report
     x.eqCurves = {{0, 0, 0, 0, 0, 0, 0, 0, 0},   {6, 5, 3, 1, 0, 0, 0, 0, 0},     {2, 1, 0, -1, -1, 0, 1, 1, 0},
-                  {4, 3, 1, 0, -1, 0, 2, 3, 3}, {-1, -1, 0, 1, 2, 3, 3, 2, 1},   {0, 0, 0, 0, 0, 2, 4, 5, 6}};
+                  {4, 3, 1, 0, -1, 0, 2, 3, 3}, {-1, -1, 0, 1, 2, 3, 3, 2, 1},   {0, 0, 0, 0, 0, 2, 4, 5, 6},
+                  {3, 2, 0, 0, 1, 1, 2, 1, 0}};
     x.hasFind = true;
     x.hasTouchLock = true;
     return d;
@@ -292,6 +293,140 @@ BluetoothListedDevice Plain(const wchar_t* name, BluetoothDeviceCategory c, int 
     d.category = c;
     d.battery = battery;
     return d;
+}
+// A made-up album cover: a dusk sky over a dark sea, with a low sun.
+PixelsRef CoverArt() {
+    BitmapPixels px;
+    px.width = px.height = 256;
+    px.bgra.resize(256 * 256 * 4);
+    for (int y = 0; y < 256; ++y) {
+        for (int x = 0; x < 256; ++x) {
+            const float t = y / 255.0f;
+            float r = 255 * (1 - t) * 0.98f + 60 * t, g = 120 * (1 - t) + 30 * t, b = 90 * (1 - t) + 140 * t;
+            if (y > 170) { r *= 0.25f; g *= 0.3f; b = 70 + 30 * std::sin(x * 0.3f + y * 0.7f); }
+            const float dx = x - 150.0f, dy = y - 150.0f;
+            if (dx * dx + dy * dy < 34 * 34 && y <= 170) { r = 255; g = 214; b = 120; }
+            uint8_t* p = px.bgra.data() + (size_t(y) * 256 + x) * 4;
+            p[0] = uint8_t(std::clamp(b, 0.0f, 255.0f)), p[1] = uint8_t(std::clamp(g, 0.0f, 255.0f));
+            p[2] = uint8_t(std::clamp(r, 0.0f, 255.0f)), p[3] = 255;
+        }
+    }
+    // Through the mod's own decoder, so the accent it samples from album art is set as on a real PC.
+    std::vector<uint8_t> png;
+    BitmapPixels decoded;
+    if (EncodePngBytes(px.width, px.height, px.bgra, &png) && DecodeImageBytesToPixels(png, &decoded)) {
+        px = std::move(decoded);
+    }
+    px.generation = ++g_artGenerationCounter;
+    return PixelsRef(std::move(px));
+}
+
+// A playing song with made-up synced lyrics, frozen at posMs.
+SharedState SongAt(int64_t posMs, bool words = false) {
+    SharedState st;
+    MediaSnapshot& m = st.media;
+    m.available = true;
+    m.playing = true;
+    m.title = L"Paper Lanterns";
+    m.artist = L"The Night Shift";
+    m.sourceName = L"Spotify";
+    m.art = CoverArt();
+    m.artGeneration = m.art->generation;
+    m.endTicks = 214'000LL * 10000;
+    m.clock.anchorMs = double(posMs);
+    m.clock.anchorSec = 1e12;  // the clock stands still at posMs
+    m.clock.playing = true;
+    m.clock.durationMs = 214'000.0;
+    m.positionTicks = posMs * 10000;
+    std::vector<LyricsLine> v;
+    const std::pair<int64_t, const wchar_t*> text[] = {
+        {12000, L"Streetlights hum a quiet tune"},
+        {15200, L"We were dancing on the roof"},
+        {18400, L"Paper lanterns, burning slow"},
+        {21900, L"Every one a wish we never told"},
+        {26100, L"Hold on, hold on to the afterglow"},
+        {30000, L""},
+        {38000, L"Morning comes and takes it all away"},
+        {42200, L"Still I hear you say"},
+        {44500, L"And the city lights keep falling like the rain upon the window glass"},
+        {50500, L"Paper lanterns"},
+    };
+    for (const auto& [t, x] : text) {
+        LyricsLine l;
+        l.timeMs = t;
+        l.text = x;
+        v.push_back(l);
+    }
+    if (words) {
+        // Word stamps for "Every one a wish we never told".
+        LyricsLine& l = v[3];
+        const int64_t at[] = {21900, 22300, 22650, 22800, 23300, 23600, 24100};
+        size_t pos = 0;
+        for (int64_t t : at) {
+            LyricsWord w;
+            w.startMs = t;
+            w.charStart = uint32_t(pos);
+            l.words.push_back(w);
+            pos = l.text.find(L' ', pos);
+            pos = pos == std::wstring::npos ? l.text.size() : pos + 1;
+        }
+        l.endMs = 25300;
+    }
+    st.lyrics.hasData = true;
+    st.lyrics.synced = true;
+    st.lyrics.matchedTitle = m.title;
+    st.lyrics.matchedArtist = m.artist;
+    st.lyrics.lines = LyricsLines(std::move(v));
+    for (auto& w : st.waveform) w = 0.85f;  // loud music, for the border pulse
+    st.waveformWrite = st.waveform.size();
+    return st;
+}
+
+// The collapsed media pill carrying lyrics (as wide as the island makes it).
+bool ShootLyricsPill(Renderer& r, const SharedState& state, const std::wstring& file) {
+    const Settings s = GetSettingsCopy();
+    g_pinnedExpanded = false;
+    Activity a = ActivityForKind(IslandKind::Media, s, state);
+    a.width = kCollapsedLyricsWidth * s.sizeScale;
+    double now = NowSeconds();
+    for (int i = 0; i < 90; ++i) {
+        now += 1.0 / 60.0;
+        r.Render(state, s, a, std::nullopt, a.width, a.height, 0.0f, false, false, now);
+        Sleep(4);
+    }
+    return SaveFrame(r, file);
+}
+
+// The expanded media card (full lyrics view when g_immersiveLyrics is on).
+bool ShootMedia(Renderer& r, const SharedState& state, const std::wstring& file) {
+    const Settings s = GetSettingsCopy();
+    g_pinnedExpanded = true;
+    g_idleTab = MediaTabIndex(s);
+    const float h = MediaExpandedHeight(s);
+    const Activity media{IslandKind::Media, MediaLayout::kExpandedWidth * s.sizeScale, h * s.sizeScale};
+    double now = NowSeconds();
+    for (int i = 0; i < 90; ++i) {
+        now += 1.0 / 60.0;
+        r.Render(state, s, media, std::nullopt, media.width, media.height, 0.0f, true, true, now);
+        Sleep(4);
+    }
+    return SaveFrame(r, file);
+}
+// The expanded media view on the Lyrics tab.
+bool ShootLyricsTab(Renderer& r, const SharedState& state, const std::wstring& file) {
+    const Settings s = GetSettingsCopy();
+    g_pinnedExpanded = true;
+    g_lyricsTabAvailable = true;
+    g_idleTab = LyricsTabIndex(s);
+    const float h = MediaExpandedHeight(s);
+    const Activity media{IslandKind::Media, MediaLayout::kExpandedWidth * s.sizeScale, h * s.sizeScale};
+    double now = NowSeconds();
+    for (int i = 0; i < 90; ++i) {
+        now += 1.0 / 60.0;
+        r.Render(state, s, media, std::nullopt, media.width, media.height, 0.0f, true, true, now);
+        Sleep(4);
+    }
+    return SaveFrame(r, file);
 }
 }  // namespace
 
@@ -550,6 +685,61 @@ int wmain(int argc, wchar_t** argv) {
         } else {
             ++failed;
         }
+    }
+    // Lyrics: the full lyrics view (mid-line, word timing, a break) and the collapsed pill.
+    g_hostSettings[L"Modules.MediaTabLyrics"] = L"true";
+    g_hostSettings[L"Modules.Lyrics"] = L"true";
+    LoadSettings();
+    if (want(L"lyrics-view")) {
+        g_immersiveLyrics = true;
+        if (!ShootMedia(r, SongAt(23200), out + L"lyrics-view.png")) ++failed;
+    }
+    if (want(L"lyrics-view-words")) {
+        g_immersiveLyrics = true;
+        if (!ShootMedia(r, SongAt(23200, true), out + L"lyrics-view-words.png")) ++failed;
+    }
+    if (want(L"lyrics-view-break")) {
+        g_immersiveLyrics = true;
+        if (!ShootMedia(r, SongAt(33500), out + L"lyrics-view-break.png")) ++failed;
+    }
+    if (want(L"lyrics-tab")) {
+        g_immersiveLyrics = false;
+        if (!ShootLyricsTab(r, SongAt(23200, true), out + L"lyrics-tab.png")) ++failed;
+    }
+    if (want(L"lyrics-tab-plain")) {
+        g_immersiveLyrics = false;
+        SharedState st = SongAt(60000);
+        st.lyrics.synced = false;
+        if (!ShootLyricsTab(r, st, out + L"lyrics-tab-plain.png")) ++failed;
+    }
+    if (want(L"player")) {
+        g_immersiveLyrics = false;
+        g_hostSettings[L"Modules.SpotifyClientId"] = L"0123456789abcdef0123456789abcdef";
+        LoadSettings();
+        SharedState st = SongAt(23200);
+        st.media.sourceAppUserModelId = L"Spotify.exe";
+        SpotifyLike::g_signedIn = true;
+        SpotifyLike::g_liked = 1;
+        st.media.canShuffle = st.media.canRepeat = true;
+        st.media.shuffle = true;
+        st.media.repeat = 1;
+        g_mediaCanShuffle = g_mediaCanRepeat = true;
+        if (!ShootMedia(r, st, out + L"player.png")) ++failed;
+        st.media.shuffle = false;
+        st.media.repeat = 0;
+        SpotifyLike::g_liked = 0;
+        if (!ShootMedia(r, st, out + L"player-modes-off.png")) ++failed;
+    }
+    if (want(L"pill-lyrics")) {
+        g_immersiveLyrics = false;
+        g_hostValues[L"CollapsedLyrics"] = 1;
+        LoadSettings();
+        if (!ShootLyricsPill(r, SongAt(27600), out + L"pill-lyrics.png")) ++failed;
+        if (!ShootLyricsPill(r, SongAt(47300), out + L"pill-lyrics-long.png")) ++failed;
+        if (!ShootLyricsPill(r, SongAt(44700), out + L"pill-lyrics-long-start.png")) ++failed;
+        if (!ShootLyricsPill(r, SongAt(46200), out + L"pill-lyrics-long-mid.png")) ++failed;
+        g_hostValues[L"CollapsedLyrics"] = 0;
+        LoadSettings();
     }
     return failed ? 1 : 0;
 }

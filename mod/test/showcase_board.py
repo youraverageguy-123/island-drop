@@ -102,6 +102,10 @@ single('air-quality', 'air-quality')
 single('transfers', 'transfers')
 single('clipboard-tab', 'clipboard-picked')
 single('file-tray', 'filetray')
+single('player', 'player')
+single('lyrics-view', 'lyrics-view-words')
+single('lyrics-tab', 'lyrics-tab')
+single('lyrics-pill', 'pill-lyrics')
 
 # Boards: a whole feature at a glance.
 board('board-island-drop', [[('pill-drop-received', 'A file from the phone, ready to open'),
@@ -125,3 +129,7 @@ board('board-weather-transfers', [[('weather', 'A living sky with the next hours
                                    ('transfers', 'Downloads and copies, with ETA')]],
       caption='Weather, air quality and Transfers')
 board('board-mic-mute', [[('pill-mic-muted', 'Ctrl+Alt+M mutes every microphone')]])
+board('board-music', [[('player', 'The player, in the album\u2019s colours'),
+                        ('lyrics-view-words', 'Full lyrics, word by word'),
+                        ('lyrics-tab', 'The Lyrics tab')]],
+      caption='Music and lyrics')

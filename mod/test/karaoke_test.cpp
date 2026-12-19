@@ -328,6 +328,11 @@ static void HostileTests(const std::wstring& seedYaml) {
                   back.lines[0].words[3].charStart == e.lines[0].words[3].charStart &&
                   back.lines[0].endMs == e.lines[0].endMs,
               "v2 entry round-trips with end times and words");
+        Check(!back.extrasTried, "extra sources not tried unless marked");
+        e.extrasTried = true;
+        Check(LyricsCache::ParseEntry(LyricsCache::SerializeEntry(e, L"Song", L"Artist"), &back) && back.extrasTried,
+              "the 'extra sources tried' mark round-trips");
+        e.extrasTried = false;
         const std::string head = good.substr(0, good.find("---\n") + 4);
         auto parse = [&](const std::string& body, LyricsCache::Entry* out) { return LyricsCache::ParseEntry(head + body, out); };
         LyricsCache::Entry t;
@@ -399,6 +404,68 @@ static void HostileTests(const std::wstring& seedYaml) {
         Check(bad == 0 && nonEmpty > 100 && withWords > 10, label);
         if (bad) std::printf("----\n%ls\n----\n", firstInput.c_str());
     }
+}
+
+// ── LRC parser ───────────────────────────────────────────────────────────────
+static void LrcTests() {
+    std::printf("lrc parser\n");
+    auto one = [](const wchar_t* text) { return LrcFormat::Parse(text); };
+    {
+        const auto l = one(L"[00:12.34]Hello\n[00:12.5]half\n[00:13.345]three digits\n[00:14:56]colon\n[01:02]no fraction");
+        Check(l.size() == 5, "five stamped lines");
+        Check(l.size() == 5 && l[0].timeMs == 12340, "[00:12.34] = 12.340 s");
+        Check(l.size() == 5 && l[1].timeMs == 12500, "[00:12.5] = 12.500 s (not 12.050)");
+        Check(l.size() == 5 && l[2].timeMs == 13345, "[00:13.345] = 13.345 s (not 16.45)");
+        Check(l.size() == 5 && l[3].timeMs == 14560, "[00:14:56] = 14.560 s");
+        Check(l.size() == 5 && l[4].timeMs == 62000, "[01:02] = 62 s");
+    }
+    {
+        const auto l = one(L"[ar:Someone]\r\n[00:30.00][00:10.00]chorus\r\n[00:20.00]verse\r\n");
+        Check(l.size() == 3, "one line per stamp, metadata skipped");
+        Check(l.size() == 3 && l[0].timeMs == 10000 && l[1].timeMs == 20000 && l[2].timeMs == 30000,
+              "lines come out sorted");
+        Check(l.size() == 3 && l[0].text == L"chorus" && l[1].text == L"verse", "CRLF is not part of the text");
+    }
+    {
+        const auto l = one(L"[offset:+500]\n[00:10.00]a\n[00:00.20]b");
+        Check(l.size() == 2 && l[0].timeMs == 0 && l[1].timeMs == 9500, "[offset:+500] = everything 0.5 s sooner");
+        const auto m = one(L"[offset:-250]\n[00:10.00]a");
+        Check(m.size() == 1 && m[0].timeMs == 10250, "[offset:-250] = later");
+    }
+    {
+        const auto l = one(L"[00:05.00]<00:05.00>Hold <00:05.60>my <00:06.10>hand<00:07.00>");
+        Check(l.size() == 1 && l[0].text == L"Hold my hand", "word stamps are taken out of the text");
+        Check(l.size() == 1 && l[0].words.size() == 3, "three timed words");
+        if (l.size() == 1 && l[0].words.size() == 3) {
+            Check(l[0].words[1].charStart == 5 && l[0].words[1].startMs == 5600, "\"my\" starts at char 5, 5.6 s");
+            Check(l[0].words[2].charStart == 8 && l[0].words[2].startMs == 6100, "\"hand\" starts at char 8, 6.1 s");
+        }
+        const auto p = one(L"[00:05.00]Hold <00:05.60>my hand");
+        Check(p.size() == 1 && p[0].words.empty() && p[0].text == L"Hold my hand", "partial word stamps: line timing");
+    }
+    {
+        const auto l = one(L"[00:10.00]\n[xx:yy]junk\n[00:99999999.00]too far\n[12]no colon\n[00:11.00] spaced ");
+        Check(l.size() == 2 && l[0].text.empty() && l[1].text == L"spaced", "junk stamps are skipped, blanks kept");
+    }
+    // Hostile input never breaks what the views rely on.
+    bool ok = true;
+    static const wchar_t kBits[] = L"[]<>:.,0123456789 \n\roffset:-+abc\xfeff\x00e9";
+    for (int n = 0; n < 4000 && ok; ++n) {
+        std::wstring t;
+        const uint32_t len = Rand(120);
+        for (uint32_t i = 0; i < len; ++i) t += kBits[Rand(ARRAYSIZE(kBits) - 1)];
+        const auto l = LrcFormat::Parse(t);
+        std::string why;
+        for (size_t i = 0; i < l.size() && ok; ++i) {
+            if (const char* b = BrokenLine(l[i], false)) { ok = false; why = b; }
+            if (l[i].timeMs < 0 || l[i].timeMs > LrcFormat::kMaxMs) { ok = false; why = "time out of range"; }
+            if (i && l[i].timeMs < l[i - 1].timeMs) { ok = false; why = "not sorted"; }
+            const int64_t next = i + 1 < l.size() ? l[i + 1].timeMs : l[i].timeMs + 4000;
+            if (ok && !TimingInRange(l[i], next)) { ok = false; why = "lit characters outside the text"; }
+        }
+        if (!ok) std::printf("    broke (%s) on: %ls\n", why.c_str(), t.c_str());
+    }
+    Check(ok, "4000 random LRC files parse into valid lines");
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -513,6 +580,8 @@ int wmain(int argc, wchar_t** argv) {
         }
         Check(!real.empty() && withWords > 0, "real lyricsfile parses with word timing");
     }
+
+    LrcTests();
 
     std::printf(g_fail ? "%d FAILED\n" : "all karaoke checks passed\n", g_fail);
     return g_fail ? 1 : 0;

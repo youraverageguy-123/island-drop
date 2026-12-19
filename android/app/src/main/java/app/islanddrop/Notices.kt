@@ -18,6 +18,7 @@ object Notices {
     const val ID_RING = 2
     const val ID_UPDATE = 3
     const val ID_CLIPBOARD = 4
+    const val ID_SPOTIFY = 5                 // "Your PC wants to move music here" (Continue on phone)
 
     fun setup(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java)

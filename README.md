@@ -21,9 +21,90 @@ both devices are online; for huge files on the same home Wi-Fi, LocalSend is fas
 
 ![Weather, air quality and Transfers](docs/previews/board-weather-transfers.png)
 
-These pictures are drawn by the mod's own renderer from sample data (`node mod\test\build-showcase.mjs`, then
-`python mod\test\showcase_board.py mod\test\build\shots docs\previews`), not captured from anyone's screen.
-Each feature also has its own picture in [`docs/previews/`](docs/previews/).
+## New in 1.5
+
+### Music and lyrics
+![The player, full lyrics and the Lyrics tab](docs/previews/board-music.png)
+
+The player takes the album's colours and shows the line being sung. Shuffle, repeat and a button for the full lyrics
+are on it too. A heart that saves the song to your Liked Songs needs your own free Spotify Client ID (set up once,
+the steps are in the setting).
+
+**Song Map:** with synced lyrics, the progress bar shows verse, chorus and bridge. Hover a part to see its first line,
+or click **Chorus** to jump to the next one.
+
+![Song Map](docs/previews/song-map.gif)
+
+**Lyrics that perform:** louder words get bolder, held notes stretch, and ad-libs float away.
+
+![Performing lyrics](docs/previews/performing-lyrics.gif)
+
+**A breath before the chorus:** the pill draws in, then blooms on the chorus's first word.
+
+![Chorus bloom](docs/previews/chorus-bloom.gif)
+
+**Liquid island:** a download that starts while music plays splits off as a droplet and merges back when it's done.
+The edge fills green when you plug in the charger.
+
+![Liquid island](docs/previews/liquid-island.gif)
+
+**Song change:** the pill shows the new song for a moment.
+
+![Song change](docs/previews/song-peek.gif)
+
+### Touchpad gestures
+**Two-finger swipe** left or right on the island skips to the next or previous song, on the closed pill and on the
+open pages.
+
+![Two-finger song swipe](docs/previews/song-swipe.gif)
+
+**Edge slides:** with the pointer on the island, slide one finger along the touchpad's left edge for brightness or its
+right edge for volume. Needs a precision touchpad and, for brightness, a built-in screen.
+
+![Edge slides](docs/previews/edge-slides.gif)
+
+### Sound
+**Sound tab:** every app with its own volume, live level and mute button, and one click to switch the PC's output.
+
+![Sound tab](docs/previews/sound-tab.gif)
+
+**An output for each app:** keep Spotify on your earbuds and send a game to the speaker. This uses a Windows interface
+that isn't documented, so a future Windows update could break it.
+
+![An output for each app](docs/previews/app-outputs.gif)
+
+**Smart audio:** music turns down when another app plays over it, then comes back. During a call it pauses, and the
+pill shows the call's length with a microphone button.
+
+![Smart audio](docs/previews/smart-audio.gif)
+
+### Everyday
+**Quick settings:** right-click for one scrolling page with all the menu's options. Shift+right-click opens the
+classic menu.
+
+![Quick settings](docs/previews/quick-settings.gif)
+
+**Notifications** queue up instead of replacing each other, login codes get **Copy code**, and a click opens the app.
+
+![Notifications](docs/previews/notifications.gif)
+
+**While you were away:** after 10 minutes or more locked, one card sums up what you missed.
+
+![While you were away](docs/previews/away-card.gif)
+
+**Lock, keep awake, internet:** music pauses when the PC locks and plays again when you're back, **Keep awake** stops
+the PC sleeping, and a pill tells you when the internet drops and returns.
+
+![Pause on lock, Keep awake and internet alerts](docs/previews/lock-awake-internet.gif)
+
+**Continue on phone:** move the song from the PC to your phone, and bring it back. Needs Spotify Premium and the
+Spotify Client ID. Waking Spotify on the phone also needs Island Drop and phone app 1.2.3 or later.
+
+![Continue on phone](docs/previews/continue-on-phone.gif)
+
+The pictures and GIFs here are drawn by the mod's own code from made-up songs, apps and messages, not captured from
+anyone's screen. The touchpad, lock screen and phone next to the island are illustrations. To make them again, see
+[Tests](#tests). Each feature also has its own picture in [`docs/previews/`](docs/previews/).
 
 ## Also in this fork
 - **Mic mute:** Ctrl+Alt+M mutes every microphone at once, with a red mic-off icon while an app uses it muted.
@@ -49,7 +130,8 @@ Each feature also has its own picture in [`docs/previews/`](docs/previews/).
   find finished downloads in a history. Paths and titles never go into logs.
 - **Weather and air quality:** a living sky drawn for the real conditions and the next hours, and an Air Quality
   tab (India, US or EU index, each pollutant, the last 24 hours) from Open-Meteo.
-- **Karaoke lyrics** that follow the singer's voice rather than only the line timings.
+- **Karaoke lyrics**, lit word by word. Click the line being sung in the full lyrics view to sync a song yourself; the
+  island remembers it. **Sync Assist** (experimental, off by default) listens to the song and tries to do it for you.
 
 ## Get it running
 
@@ -141,10 +223,14 @@ block (crypto, HTTP, WebSocket, QR) on its own with Windhawk's clang and runs it
 relay, cross-checked with the phone's crypto and an independent QR decoder. It also unit-tests the Galaxy Buds
 protocol core with frames captured from a real Buds3 Pro.
 
+The pictures: `node mod\test\build-showcase.mjs`, then
+`python mod\test\showcase_board.py mod\test\build\shots docs\previews`. The GIFs: record the `real-` scenes with
+`mod\test\build-mockups.mjs`, then run `mod\test\readme_gifs.py` (each file's first lines say how).
+
 ## Credits
 - **Island Drop** (relay, phone apps, and the Island Drop parts of the mod), the mic mute, the Bluetooth devices tab
   and the Galaxy Buds controls, the Transfers card, the Clipboard tab and File Tray sending, the living-sky weather
-  and Air Quality tabs, the karaoke timing, and the README pictures:
+  and Air Quality tabs, the karaoke timing, everything under *New in 1.5*, and the README pictures:
   [youraverageguy-123](https://github.com/youraverageguy-123).
 - **Galaxy Buds protocol:** the public notes of [Galaxy Buds Client](https://github.com/timschneeb/GalaxyBudsClient)
   were the reference (independent implementation, no code copied).

@@ -23,5 +23,6 @@ $errors = ([regex]::Matches($out, "error:")).Count
 ($out -split "`n" | Select-String "warning:|error:" | Select-Object -First 30) | ForEach-Object { $_.Line }
 $text = [IO.File]::ReadAllText($mod)
 $bare = ([regex]::Matches($text, "(?<!`r)`n")).Count
+$bare += ([regex]::Matches($text, "`r(?!`n)")).Count  # a CR without its LF (doubled line endings) counts too
 "warnings: $warnings  errors: $errors  bare LF: $bare"
 if ($errors -gt 0 -or $bare -gt 0) { exit 1 }

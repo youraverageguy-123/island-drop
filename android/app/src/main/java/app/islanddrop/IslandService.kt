@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -20,6 +21,7 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
+import android.media.browse.MediaBrowser
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -79,6 +81,7 @@ class IslandService : Service() {
         const val ACTION_COPY = "app.islanddrop.COPY"
         const val ACTION_UNPAIR = "app.islanddrop.UNPAIR"
         const val ACTION_STOP_RING = "app.islanddrop.STOP_RING"
+        private const val SPOTIFY = "com.spotify.music"
         const val EXTRA_ID = "id"
         const val EXTRA_TEXT = "text"
         const val EXTRA_SHARE = "share"
@@ -634,8 +637,58 @@ class IslandService : Service() {
             "status-request" -> sendStatus()
             "ring" -> startRinging()
             "ring-stop" -> stopRinging()
+            "open-spotify" -> main.post { wakeSpotify() }
+            "open-spotify-app" -> main.post { openSpotify() }
             "clipboard" -> (s.body["text"] as? String)?.let { syncedClipboard(it, s.t) }
         }
+    }
+
+    private var spotifyBrowser: MediaBrowser? = null
+    private val main = Handler(Looper.getMainLooper())  // MediaBrowser and activity starts want the main thread
+
+    /**
+     * Continue on phone, first try: start Spotify in the background, without opening it, by connecting to its media
+     * browser service (what Android Auto and watches do). Once it runs, Spotify Connect lists this phone and the PC
+     * can move the music here. If that isn't enough, the PC follows up with "open-spotify-app".
+     */
+    private fun wakeSpotify() {
+        val svc = runCatching {
+            packageManager.queryIntentServices(Intent("android.media.browse.MediaBrowserService").setPackage(SPOTIFY), 0)
+                .firstOrNull()?.serviceInfo
+        }.getOrNull() ?: return openSpotify()
+        runCatching { spotifyBrowser?.disconnect() }
+        val browser = MediaBrowser(this, ComponentName(svc.packageName, svc.name), object : MediaBrowser.ConnectionCallback() {
+            override fun onConnectionFailed() = openSpotify()
+        }, null)
+        spotifyBrowser = browser
+        if (runCatching { browser.connect() }.isFailure) openSpotify()
+        // Spotify keeps running on its own once started; let go of it after a while.
+        main.postDelayed({
+            if (spotifyBrowser === browser) {
+                runCatching { browser.disconnect() }
+                spotifyBrowser = null
+            }
+        }, 60_000L)
+    }
+
+    /**
+     * Continue on phone: the PC is moving Spotify here, and Spotify lists this phone only while its app runs.
+     * With "Display over other apps" allowed, Android lets the service start it; otherwise a notification asks for a tap.
+     */
+    private fun openSpotify() {
+        val launch = packageManager.getLaunchIntentForPackage(SPOTIFY) ?: return
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val started = android.provider.Settings.canDrawOverlays(this) && runCatching { startActivity(launch) }.isSuccess
+        if (started) return
+        Notices.nm(this).notify(Notices.ID_SPOTIFY, Notification.Builder(this, Notices.CH_ACTIVITY)
+            .setSmallIcon(R.drawable.ic_stat_island)
+            .setContentTitle("Your PC wants to move music here")
+            .setContentText("Tap to open Spotify")
+            .setContentIntent(PendingIntent.getActivity(this, 11, launch,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+            .setAutoCancel(true)
+            .setTimeoutAfter(60_000L)
+            .build())
     }
 
     private var lastClipboardWrite = 0L
