@@ -80,7 +80,7 @@ class SendActivity : ComponentActivity() {
         val files = opened.map { it.second!! }
         if (closed || isFinishing) { files.forEach { it.close() }; return }
         if (!paired) {
-            Toast.makeText(this, "Pair Island with your PC first", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Connect Island to your PC first", Toast.LENGTH_LONG).show()
             startActivity(Intent(this, MainActivity::class.java))
             closeSheet()
             return

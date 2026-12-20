@@ -95,7 +95,7 @@ class ClipActivity : Activity() {
         if (!hasFocus || done) return
         done = true
         if (PairStore(this).load() == null) {
-            Toast.makeText(this, "Pair Island with your PC first", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Connect Island to your PC first", Toast.LENGTH_LONG).show()
             startActivity(Intent(this, MainActivity::class.java))
             return finish()
         }

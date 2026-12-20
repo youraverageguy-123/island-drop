@@ -17,9 +17,11 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -44,8 +46,6 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -141,6 +141,7 @@ fun ago(at: Long): String = DateUtils.getRelativeTimeSpanString(at, System.curre
 
 fun sentState(e: ReceivedHistory.Entry): String = when (e.status) {
     "sending" -> "Sending…"
+    "waiting" -> "Sends when your PC is back"
     "sent" -> "Waiting for the PC"
     "delivered" -> "Delivered ✓"
     "expired" -> "Not picked up"
@@ -217,7 +218,7 @@ fun IslandCard(modifier: Modifier = Modifier, padding: PaddingValues = PaddingVa
 
 @Composable
 fun SectionLabel(text: String, modifier: Modifier = Modifier) {
-    Text(text.uppercase(), style = MaterialTheme.typography.labelSmall, color = Island.Muted,
+    Text(text, style = MaterialTheme.typography.labelLarge, color = Island.Muted,
         modifier = modifier.padding(start = 6.dp, bottom = 8.dp, top = 4.dp))
 }
 
@@ -240,32 +241,6 @@ fun PillButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier,
             Spacer(Modifier.width(8.dp))
         }
         Text(text, color = fg, style = MaterialTheme.typography.labelLarge, maxLines = 1)
-    }
-}
-
-/** The black pill with a coloured dot: Connected / Reconnecting / Not running. */
-@Composable
-fun StatusPill(status: String, modifier: Modifier = Modifier) {
-    val color = when {
-        status.startsWith("Connected") -> Island.Green
-        status.startsWith("Connecting") || status.startsWith("Reconnecting") -> Island.Orange
-        else -> Island.Red
-    }
-    val label = when {
-        status.startsWith("Connected") -> "Connected to your PC"
-        else -> status
-    }
-    Row(
-        modifier
-            .clip(Island.Pill)
-            .background(Island.Black)
-            .border(1.dp, Island.Stroke, Island.Pill)
-            .padding(horizontal = 14.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(Modifier.size(8.dp).clip(CircleShape).background(color))
-        Spacer(Modifier.width(8.dp))
-        Text(label, style = MaterialTheme.typography.labelMedium, color = Island.Text, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -350,7 +325,7 @@ fun transferLine(t: IslandState.Transfer): String = when (t.phase) {
     IslandState.Phase.Failed -> t.message ?: "Failed"
     IslandState.Phase.Cancelled -> if (t.outgoing) "Cancelled" else "Declined"
     IslandState.Phase.Paused -> "Paused · ${Pretty.bytes(t.done)} of ${Pretty.bytes(t.total)}"
-    IslandState.Phase.Waiting -> "${(t.fraction * 100).toInt()}% · waiting for the PC to catch up"
+    IslandState.Phase.Waiting -> t.message ?: "${(t.fraction * 100).toInt()}% · waiting for the PC to catch up"
     IslandState.Phase.Running -> listOf("${(t.fraction * 100).toInt()}% of ${Pretty.bytes(t.total)}",
         Pretty.progressLine(t.bytesPerSec, t.secondsLeft)).filter { it.isNotEmpty() }.joinToString(" · ")
 }

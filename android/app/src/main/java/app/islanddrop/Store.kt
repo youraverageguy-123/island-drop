@@ -14,10 +14,11 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** The pairing (relay URL, pair id, secret), encrypted with a non-exportable Android Keystore key. */
+/** The pairing: pair id, secret, and a relay URL or "" (same Wi-Fi only). Encrypted with a non-exportable Android Keystore key. */
 class PairStore(context: Context) {
     data class Pairing(val base: String, val pairId: String, val secret: String) {
         val keys: IslandCrypto.Keys by lazy { IslandCrypto.derive(secret) }
+        val hasRelay get() = base.isNotEmpty()
         fun relay() = Relay(base, pairId, keys.authToken)
     }
 
@@ -66,6 +67,11 @@ class Prefs(context: Context) {
         get() = p.getBoolean("autoAccept", true)
         set(v) = p.edit().putBoolean("autoAccept", v).apply()
 
+    /** What the PC calls itself, from the last time it connected. */
+    var pcName: String?
+        get() = p.getString("pcName", null)
+        set(v) = p.edit().putString("pcName", v).apply()
+
     /** Show the small card over the home screen (needs "Display over other apps" + "Usage access"). */
     var popupOnHome: Boolean
         get() = p.getBoolean("popupOnHome", true)
@@ -94,10 +100,15 @@ class Prefs(context: Context) {
         get() = p.getBoolean("autoCopyImages", true)
         set(v) = p.edit().putBoolean("autoCopyImages", v).apply()
 
-    /** The guided permission setup has been shown once (the Home banner covers anything still missing). */
+    /** The first connection has been walked through once. */
     var onboarded: Boolean
         get() = p.getBoolean("onboarded", false)
         set(v) = p.edit().putBoolean("onboarded", v).apply()
+
+    /** Permission tips on Home the user closed (their titles). Settings still lists them all. */
+    var closedTips: Set<String>
+        get() = p.getStringSet("closedTips", emptySet())!!.toSet()
+        set(v) = p.edit().putStringSet("closedTips", v).apply()
 
     /** History shows images as a grid. */
     var historyGrid: Boolean
@@ -145,7 +156,8 @@ class Prefs(context: Context) {
 class ReceivedHistory(private val file: File) {
     /**
      * dir: "in" (from the PC) or "out" (sent to the PC). For "out", status is sending → sent (on the relay,
-     * waiting for the PC) → delivered (the PC took it), or expired / failed / cancelled; msgId is the relay's id.
+     * waiting for the PC) → delivered (the PC took it), waiting (kept on this phone until the PC is on the same
+     * Wi-Fi), or expired / failed / cancelled; msgId is the relay's id.
      */
     data class Entry(
         val id: String, val name: String, val size: Long, val mime: String, val at: Long,

@@ -9,24 +9,31 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,43 +50,36 @@ import app.islanddrop.Stores
 @Composable
 fun HomeTab(a: MainActivity, openEntry: (String) -> Unit, typeText: () -> Unit, showAll: () -> Unit) {
     val context = LocalContext.current
-    val status by IslandState.status.collectAsStateWithLifecycle()
+    val link by IslandState.link.collectAsStateWithLifecycle()
     val historyVersion by IslandState.history.collectAsStateWithLifecycle()
     val pairingVersion by IslandState.pairing.collectAsStateWithLifecycle()
-    val recent = remember(historyVersion) { Stores.history(context).all().take(10) }
-    val missing = remember(pairingVersion) { a.permissions().filter { !it.ok } }
+    val all = remember(historyVersion) { Stores.history(context).all() }
+    val recent = remember(all) { all.take(10) }
+    val waiting = remember(all) { all.count { it.sent && it.status == "waiting" } }
+    var closedTips by remember { mutableStateOf(a.prefs.closedTips) }
+    // Not on the first look, only once files have come and gone: the two permissions that keep them arriving.
+    val tip = remember(pairingVersion, closedTips, recent.isEmpty()) {
+        if (recent.isEmpty()) null else a.permissions().take(2).firstOrNull { !it.ok && it.title !in closedTips }
+    }
 
-    TabPage("Island", trailing = { StatusPill(status) }) {
-        LazyColumn(contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = bottomClearance()),
-            verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            if (missing.isNotEmpty()) item {
-                val p = missing.first()
-                Row(
-                    Modifier.fillMaxWidth().clip(Island.Card).background(Island.Orange.copy(alpha = 0.12f))
-                        .border(1.dp, Island.Orange.copy(alpha = 0.35f), Island.Card).clickable(role = Role.Button, onClick = p.fix)
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.Filled.Warning, null, tint = Island.Orange)
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("Needs: ${p.title}", style = MaterialTheme.typography.titleSmall)
-                        Text(p.why, style = MaterialTheme.typography.bodySmall, color = Island.Muted)
-                    }
-                    Text("Allow", color = Island.Orange, style = MaterialTheme.typography.labelLarge)
-                }
+    Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
+        LazyColumn(contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = bottomClearance()),
+            verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            item { PcCard(remember(pairingVersion) { a.prefs.pcName } ?: "Your PC", link, waiting) }
+            if (tip != null) item {
+                TipCard(tip) { closedTips = closedTips + tip.title; a.prefs.closedTips = closedTips }
             }
 
             item {
                 SectionLabel("Send to PC")
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        ActionTile("Photos", "Gallery", Glyphs.Photos, Modifier.weight(1f), primary = true) { a.pickPhotos() }
-                        ActionTile("Files", "Any file", Glyphs.Folder, Modifier.weight(1f)) { a.pickFiles() }
+                        ActionTile("Photos", Glyphs.Photos, Modifier.weight(1f), primary = true) { a.pickPhotos() }
+                        ActionTile("Files", Glyphs.Folder, Modifier.weight(1f)) { a.pickFiles() }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        ActionTile("Paste & send", "Your clipboard", Glyphs.Paste, Modifier.weight(1f)) { a.pasteAndSend() }
-                        ActionTile("Type text", "A note or link", Glyphs.TextFields, Modifier.weight(1f)) { typeText() }
+                        ActionTile("Paste", Glyphs.Paste, Modifier.weight(1f)) { a.pasteAndSend() }
+                        ActionTile("Text", Glyphs.TextFields, Modifier.weight(1f)) { typeText() }
                     }
                 }
             }
@@ -93,11 +93,8 @@ fun HomeTab(a: MainActivity, openEntry: (String) -> Unit, typeText: () -> Unit, 
                         modifier = Modifier.clip(Island.Pill).clickable(role = Role.Button) { showAll() }.padding(horizontal = 12.dp, vertical = 12.dp))
                 }
                 if (recent.isEmpty()) {
-                    IslandCard {
-                        Text("Nothing yet", style = MaterialTheme.typography.titleSmall)
-                        Text("Share anything to Island, or drop a file on the PC's island to send it here.",
-                            color = Island.Muted, style = MaterialTheme.typography.bodySmall)
-                    }
+                    Text("Nothing yet. Files you send and receive show up here.", color = Island.Muted,
+                        style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp))
                 } else {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         items(recent, key = { it.id }) { e ->
@@ -146,19 +143,54 @@ private fun TransfersSection() {
     }
 }
 
+/** Which PC this is, and whether it can be reached right now. */
 @Composable
-private fun ActionTile(title: String, sub: String, icon: ImageVector, modifier: Modifier, primary: Boolean = false, onClick: () -> Unit) {
+private fun PcCard(name: String, link: IslandState.Link, waiting: Int) {
+    Row(Modifier.fillMaxWidth().clip(Island.Card).background(Island.Surface).padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(52.dp).clip(Island.Tile).background(Island.Raised), contentAlignment = Alignment.Center) {
+            Icon(Glyphs.Pc, null, tint = Island.Text, modifier = Modifier.size(25.dp))
+        }
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(name, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(3.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(8.dp).clip(CircleShape).background(if (link == IslandState.Link.None) Island.Orange else Island.Green))
+                Spacer(Modifier.width(8.dp))
+                val where = when (link) {
+                    IslandState.Link.Wifi -> "On this Wi-Fi"
+                    IslandState.Link.Relay -> "Over the internet"
+                    IslandState.Link.None -> "Not on this Wi-Fi"
+                }
+                Text(if (waiting > 0 && link == IslandState.Link.None) "$where · $waiting waiting to send" else where,
+                    color = Island.Muted, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+/** A permission that is missing, with the way to give it and the way to be left alone. */
+@Composable
+private fun TipCard(p: MainActivity.Perm, close: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clip(Island.Card).background(Island.Surface).padding(start = 18.dp, top = 8.dp, bottom = 14.dp, end = 6.dp)) {
+        Column(Modifier.weight(1f).padding(top = 8.dp)) {
+            Text(p.title, style = MaterialTheme.typography.titleSmall)
+            Text(p.why, style = MaterialTheme.typography.bodySmall, color = Island.Muted)
+            Spacer(Modifier.height(10.dp))
+            PillButton("Allow", p.fix, primary = false)
+        }
+        IconAction(Icons.Filled.Close, "Close", close, tint = Island.Muted)
+    }
+}
+
+@Composable
+private fun ActionTile(title: String, icon: ImageVector, modifier: Modifier, primary: Boolean = false, onClick: () -> Unit) {
     Column(
         modifier.clip(Island.Card).background(if (primary) Island.Accent else Island.Surface)
-            .border(1.dp, if (primary) Island.Accent else Island.Stroke.copy(alpha = 0.6f), Island.Card)
-            .clickable(role = Role.Button, onClick = onClick).padding(16.dp),
+            .clickable(role = Role.Button, onClick = onClick).padding(18.dp),
     ) {
-        Box(Modifier.size(40.dp).clip(RoundedCornerShape(13.dp)).background(if (primary) Island.OnAccent.copy(alpha = 0.12f) else Island.Raised),
-            contentAlignment = Alignment.Center) {
-            Icon(icon, null, tint = if (primary) Island.OnAccent else Island.Accent, modifier = Modifier.size(22.dp))
-        }
-        Spacer(Modifier.height(14.dp))
+        Icon(icon, null, tint = if (primary) Island.OnAccent else Island.Accent, modifier = Modifier.size(26.dp))
+        Spacer(Modifier.height(20.dp))
         Text(title, style = MaterialTheme.typography.titleMedium, color = if (primary) Island.OnAccent else Island.Text)
-        Text(sub, style = MaterialTheme.typography.bodySmall, color = if (primary) Island.OnAccent.copy(alpha = 0.7f) else Island.Muted)
     }
 }

@@ -5,6 +5,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- Hears the PC ask "where is my phone?" on the same Wi-Fi. -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -113,7 +115,7 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Keeps a connection to the user's own relay so files sent from their PC arrive while the app is closed" />
+                android:value="Keeps a connection to the user's own PC (on the same Wi-Fi, or through their own relay) so files sent from it arrive while the app is closed" />
         </service>
 
         <!-- Received files for pasting (Copy): read-only, by history id, only through the clipboard's own grant. -->

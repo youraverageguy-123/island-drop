@@ -33,14 +33,14 @@ object IslandCrypto {
     }
 
     /** Keys derived from the 32-byte pairing secret (b64url). */
-    class Keys(val authToken: String, val authHash: String, val encKey: ByteArray)
+    class Keys(val authToken: String, val authHash: String, val encKey: ByteArray, val lanKey: ByteArray)
 
     fun derive(secret: String): Keys {
         val raw = unb64u(secret)
         require(raw.size == 32) { "bad secret" }
         val token = b64u(hmac(raw, "island-auth-v1"))
         val hash = hex(MessageDigest.getInstance("SHA-256").digest(token.toByteArray(Charsets.UTF_8)))
-        return Keys(token, hash, hmac(raw, "island-enc-v1"))
+        return Keys(token, hash, hmac(raw, "island-enc-v1"), hmac(raw, "island-lan-v1"))
     }
 
     private fun gcm(mode: Int, key: ByteArray, iv: ByteArray, aad: ByteArray, data: ByteArray, off: Int = 0,
@@ -172,11 +172,11 @@ object IslandCrypto {
     fun decryptBlock(encKey: ByteArray, prefix: ByteArray, index: Int, last: Boolean, cipher: ByteArray): ByteArray =
         gcm(Cipher.DECRYPT_MODE, encKey, blockNonce(prefix, index), if (last) aadLast else aadMid, cipher)
 
-    /** A pairing link or QR text: https://host/p#<pairId>.<secret>. */
+    /** A pairing link or QR text: island://p#<pairId>.<secret> (same Wi-Fi only, base "") or https://host/p#… (a relay too). */
     data class PairLink(val base: String, val pairId: String, val secret: String)
 
     fun parsePairLink(text: String): PairLink? {
-        val m = Regex("""^(https?://[^/#?\s]+)/p#([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})\s*$""").find(text.trim()) ?: return null
+        val m = Regex("""^(?:island:/|(https?://[^/#?\s]+))/p#([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})\s*$""").find(text.trim()) ?: return null
         return PairLink(m.groupValues[1], m.groupValues[2], m.groupValues[3])
     }
 }

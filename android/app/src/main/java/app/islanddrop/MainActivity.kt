@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
@@ -21,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import app.islanddrop.core.IslandCrypto
+import app.islanddrop.core.RelayError
 import app.islanddrop.ui.IslandApp
 import app.islanddrop.ui.IslandTheme
 import com.google.mlkit.vision.barcode.common.Barcode
@@ -44,6 +46,10 @@ class MainActivity : ComponentActivity() {
     /** Whether a pairing is stored (null until read: it's decrypted with the Keystore, off the main thread). */
     val paired = mutableStateOf<Boolean?>(null)
     val relayHost = mutableStateOf("")
+    /** A code was just scanned: the screens follow it until the PC is found. */
+    val justPaired = mutableStateOf(false)
+    /** The scanner isn't there: offer to paste the code's link instead. */
+    val pasteLink = mutableStateOf(false)
     // Updates live here, not in the Settings tab, so switching tabs never stops a download.
     val updateAvailable = mutableStateOf<Updates.Release?>(null)
     val updateStatus = mutableStateOf("")
@@ -188,6 +194,7 @@ class MainActivity : ComponentActivity() {
         startService(Intent(this, IslandService::class.java).setAction(IslandService.ACTION_UNPAIR))
         pairs.clear()
         paired.value = false
+        justPaired.value = false
         relayHost.value = ""
         IslandState.pairingChanged()
     }
@@ -197,9 +204,8 @@ class MainActivity : ComponentActivity() {
 
     fun permissions(): List<Perm> = listOf(
         Perm("Notifications", "Pop-ups for files from your PC, with Pause and Decline",
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED &&
-                Notices.nm(this).areNotificationsEnabled()) {
-            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+            mayNotify() && Notices.nm(this).areNotificationsEnabled()) {
+            if (mayNotify()) {
                 startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
             } else {
                 notifyPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -220,6 +226,10 @@ class MainActivity : ComponentActivity() {
         },
     )
 
+    /** Before Android 13 there is nothing to ask for, only the switch in the system settings. */
+    private fun mayNotify() = Build.VERSION.SDK_INT < 33 ||
+        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+
     /** SHA-256 of the certificate this app is signed with (the release key), as shown in About. */
     fun signingFingerprint(): String = runCatching {
         val info = packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
@@ -232,23 +242,29 @@ class MainActivity : ComponentActivity() {
         val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
         GmsBarcodeScanning.getClient(this, options).startScan()
             .addOnSuccessListener { code -> code.rawValue?.let { pairWith(it) } }
-            .addOnFailureListener { Toast.makeText(this, "Scanner unavailable: ${it.message}. Paste the link instead.", Toast.LENGTH_LONG).show() }
+            .addOnFailureListener { pasteLink.value = true }
     }
 
     fun pairWith(text: String, fromOtherApp: Boolean = false) {
         val link = IslandCrypto.parsePairLink(text.trim())
         if (link == null) {
-            Toast.makeText(this, "That isn't an Island pairing code. On the PC: right-click the island › Island Drop › Pair phone.", Toast.LENGTH_LONG).show()
+            // The island shows two codes, one after the other, and the first only downloads the app.
+            Toast.makeText(this, if (text.contains("/island-drop/releases/")) "That code downloads the app. On the PC, press “I have the app” and scan the next one."
+                else "That isn't an Island code. On the PC: right-click the island › Island Drop › Connect phone.", Toast.LENGTH_LONG).show()
             return
         }
         // Android blocks cleartext HTTP for this app anyway; say why instead of failing obscurely.
-        if (!link.base.startsWith("https://", ignoreCase = true)) {
-            Toast.makeText(this, "This pairing code uses an insecure http:// relay. Island only pairs over https://.", Toast.LENGTH_LONG).show()
+        if (link.base.isNotEmpty() && !link.base.startsWith("https://", ignoreCase = true)) {
+            Toast.makeText(this, "This code uses an insecure http:// relay. Island only connects over https://.", Toast.LENGTH_LONG).show()
             return
         }
         val existing = pairs.load()
         val same = existing != null && existing.base == link.base && existing.pairId == link.pairId && existing.secret == link.secret
-        if (same) { doPair(link); return }
+        if (same) {                                  // scanned again, to be sure: nothing changes
+            justPaired.value = true
+            refreshPairing()
+            return
+        }
         if (fromOtherApp || existing != null) {
             pairPrompt.value = PairPrompt(link, replacing = existing != null, fromOtherApp = fromOtherApp)
             return
@@ -262,21 +278,27 @@ class MainActivity : ComponentActivity() {
         io.execute {
             val result = runCatching {
                 val p = PairStore.Pairing(link.base, link.pairId, link.secret)
-                val relay = p.relay()
-                relay.inbox("phone")         // proves the code is valid (401 otherwise)
+                // With a relay the code can be checked at once. If the relay doesn't answer, the same Wi-Fi may still do.
+                if (p.hasRelay) try {
+                    p.relay().inbox("phone")
+                } catch (e: Exception) {
+                    if (e is RelayError && e.status == 401) throw e
+                }
+                prefs.pcName = null                        // the new PC says its own name when it connects
+                IslandState.setLink(IslandState.Link.None)
                 pairs.save(p)
                 // The replay list is kept on purpose: clearing it would let the relay replay the last 48 h after
                 // a re-pair (noncePrefixes are random per message, so old entries never hurt a new pairing).
-                relay.hello()
+                if (p.hasRelay) runCatching { p.relay().hello() }
             }
             runOnUiThread {
                 pairing.value = false
                 result.onSuccess {
-                    Toast.makeText(this, "Paired with your PC", Toast.LENGTH_SHORT).show()
+                    justPaired.value = true
                     refreshPairing()
                 }.onFailure { e ->
-                    val msg = if (e is app.islanddrop.core.RelayError && e.status == 401)
-                        "The PC doesn't recognise this code. Show a fresh one on the PC." else "Pairing failed: ${e.message}"
+                    val msg = if (e is RelayError && e.status == 401)
+                        "The PC doesn't recognise this code. Show a fresh one on the PC." else "Couldn't connect: ${e.message}"
                     Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                 }
                 IslandState.pairingChanged()

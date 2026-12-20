@@ -32,6 +32,13 @@ object IslandState {
     private val _status = MutableStateFlow("Not running")
     val status: StateFlow<String> = _status
 
+    enum class Link { None, Wifi, Relay }
+
+    private val _link = MutableStateFlow(Link.None)
+    /** How this phone reaches the PC right now. */
+    val link: StateFlow<Link> = _link
+    fun setLink(l: Link) { _link.value = l }
+
     private val _history = MutableStateFlow(0L)
     /** Changes whenever the history list does; collect it and re-read Stores.history(). */
     val history: StateFlow<Long> = _history

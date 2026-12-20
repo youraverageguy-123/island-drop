@@ -182,7 +182,7 @@ relay URL into **Island Drop relay URL**, and click **Save settings**.
    [latest release](https://github.com/youraverageguy-123/island-drop/releases/latest) and open it. Allow
    "Install unknown apps" when Android asks.
 2. On the PC, right-click the island → **Island Drop** → **Pair phone…**. In the Island app, tap
-   **Scan pairing QR** and scan the code.
+   **Scan code** and scan the code.
 3. In the app under **Permissions**, allow all four (notifications, battery unrestricted, display over other
    apps, usage access) so files still arrive while the phone sleeps. Details in
    [`android/README.md`](android/README.md).

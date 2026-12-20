@@ -117,12 +117,13 @@ fun SettingsTab(a: MainActivity) {
                 }
             }
             item {
-                SectionLabel("Pairing")
+                SectionLabel("Your PC")
                 IslandCard {
-                    Text("Relay", style = MaterialTheme.typography.titleSmall)
-                    Text(relay, color = Island.Muted, style = MaterialTheme.typography.bodySmall)
+                    Text(prefs.pcName ?: "Your PC", style = MaterialTheme.typography.titleSmall)
+                    Text(if (relay.isEmpty()) "Connects on the same Wi-Fi" else "Connects on the same Wi-Fi, or through $relay",
+                        color = Island.Muted, style = MaterialTheme.typography.bodySmall)
                     Spacer(Modifier.height(12.dp))
-                    PillButton("Unpair", { confirmUnpair = true }, primary = false, color = Island.Red)
+                    PillButton("Disconnect", { confirmUnpair = true }, primary = false, color = Island.Red)
                 }
             }
             item {
@@ -149,7 +150,7 @@ fun SettingsTab(a: MainActivity) {
                     SwitchRow("Check once a day", "Asks github.com for a newer release", autoUpdate) { autoUpdate = it; prefs.autoUpdate = it }
                 }
                 Spacer(Modifier.height(10.dp))
-                Text("End-to-end encrypted. Your relay only ever sees ciphertext.", color = Island.Faint,
+                Text("End-to-end encrypted. Only this phone and your PC can read what you send.", color = Island.Faint,
                     style = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp))
             }
         }
@@ -157,9 +158,9 @@ fun SettingsTab(a: MainActivity) {
 
     if (confirmUnpair) AlertDialog(
         onDismissRequest = { confirmUnpair = false }, containerColor = Island.Surface,
-        title = { ObscuredTouchGuard(); Text("Unpair from this PC?") },
-        text = { Text("Files stop arriving until you pair again with a new code.", color = Island.Muted) },
-        confirmButton = { TextButton({ confirmUnpair = false; a.unpair() }) { Text("Unpair", color = Island.Red) } },
+        title = { ObscuredTouchGuard(); Text("Disconnect from this PC?") },
+        text = { Text("Files stop arriving until you scan a new code.", color = Island.Muted) },
+        confirmButton = { TextButton({ confirmUnpair = false; a.unpair() }) { Text("Disconnect", color = Island.Red) } },
         dismissButton = { TextButton({ confirmUnpair = false }) { Text("Cancel", color = Island.Muted) } },
     )
 }

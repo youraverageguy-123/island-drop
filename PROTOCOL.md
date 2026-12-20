@@ -1,5 +1,8 @@
 # Island Drop protocol (v2)
 
+Two ways for the phone and the PC to talk: directly on the same Wi-Fi (the default, see "Same Wi-Fi" at the end) and
+through an optional relay for when they are apart (everything before that).
+
 Single source of truth for the relay (`relay/src/index.ts`), the phone app (`relay/public/crypto.js`,
 `relay/public/app.js`, `relay/public/sw.js`) and the PC side (`mod/dynamic-island-for-windows.wh.cpp`).
 The relay only ever sees ciphertext and a hash of the auth token.
@@ -151,3 +154,93 @@ is sent and which way, so it can tell that something was copied on the PC, never
 - Complete messages nobody picked up are deleted after 24 h; unfinished uploads with no activity for 1 h are deleted.
 - Cloudflare free plan, per day: 100 000 Worker requests and 100 000 storage rows written. One 8 MiB part is
   about 5 rows to store plus 5 to delete, so roughly 70–80 GB of transfers per day fit in the free plan.
+
+## Same Wi-Fi (v1)
+The default way the two devices talk: straight to each other on the local network, with no relay, account or
+internet. The relay above is optional and only used while the devices can't reach each other directly. Both ways
+use the same pairing, but separate keys and separate message ids.
+
+**The phone listens and the PC always calls.** The PC opens no port, so Windows never shows a firewall question.
+
+```
+lanKey = HMAC-SHA256(key = secret, msg = "island-lan-v1")                  // 32 bytes
+tag(label, data) = HMAC-SHA256(key = lanKey, msg = ASCII(label) ‖ data)
+```
+
+### Pairing without a relay
+Pairing link / QR: `island://p#<pairId>.<secret>`. The phone stores the pairing and starts listening; the PC keeps
+searching while the code is on screen. The first connection whose handshake succeeds is the pairing. A link with
+a relay (`https://<worker>/p#…`) pairs both ways at once.
+
+### Finding the phone
+UDP port 47825. The PC asks from every adapter that leads somewhere (up, IPv4, has a gateway, Wi-Fi or cable, no VPN
+tunnel), each time in more than one way, because networks block different ones: multicast 239.255.77.77,
+the subnet's broadcast address, 255.255.255.255, the gateway (on a hotspot that is the phone) and the address that
+worked last time; now and then every address of a small (/24 or less) network.
+
+```
+question = "ISLQ" ‖ 0x01 ‖ nonce(16) ‖ tag("find", nonce)[0..16)                       // 37 bytes
+answer   = "ISLA" ‖ 0x01 ‖ u16be(tcpPort) ‖ tag("here", nonce ‖ u16be(tcpPort))[0..16)  // 23 bytes
+```
+The phone answers the sender directly and only when the tag is right, so it stays silent to everyone else on the
+network. It listens on all its networks and joins the multicast group again whenever they change.
+
+### Connection
+TCP to `tcpPort`. The PC has 10 s to finish the handshake; the phone keeps at most 16 connections.
+
+```
+PC    → "ISL1" ‖ np(32 random bytes)
+phone → nq(32 random bytes) ‖ tag("phone", np ‖ nq)
+PC    → tag("pc", np ‖ nq)
+toPhone = tag("to-phone", np ‖ nq)      toPc = tag("to-pc", np ‖ nq)         // AES-256-GCM keys, new each time
+```
+Either side drops the connection if the other's tag is wrong. From there on everything is in frames:
+
+```
+frame = u32be(length of the rest) ‖ AES-256-GCM(key of this direction, nonce = u32be(0) ‖ u64be(counter), type ‖ body)
+```
+`counter` starts at 0 in each direction and goes up by one per frame, so a frame can't be repeated, dropped or
+reordered unnoticed. `type` is one byte: `J` = a JSON object, `D` = file bytes (1 to 1 048 576). The length is at most
+1 048 576 + 17. A frame that fails to decrypt ends the connection. Both sides ignore JSON kinds and fields they don't know.
+
+The PC's first frame says what the connection is for: `{"kind":"control"}`, `put` or `get`.
+
+### Control connection
+One, kept open. It carries the signals above as plain JSON frames (`{"kind":"status",…}`; no `t`/`n`, the channel already
+prevents replays) and:
+
+| kind | direction | fields | meaning |
+|---|---|---|---|
+| `hello` | both, first | `name` | the device's name, for display |
+| `ping` / `pong` | pc → phone / answer | — | every 15 s; 40 s of silence = gone, close and search again |
+| `offer` | phone → pc | `id`, `type`, `name`, `size`, `mime`, `t` | something to fetch with `get`; everything unsent is offered again after each connect |
+| `withdraw` | phone → pc | `id` | cancelled on the phone |
+| `received` | pc → phone | `id` | an offer that was saved before (the answer to the last try got lost) |
+| `refuse` | pc → phone | `id`, `why` | the PC can't take it: without this a closed connection means "offer it again" |
+| `unpair` | both | — | the pairing was removed |
+
+### Transfers
+One connection per message. `id` = b64url of 8 random bytes, made once per message and kept for every retry; the receiver
+remembers the ids it saved (in the same list as the relay's `noncePrefix`es), so a retry is never saved twice. A message that
+is later sent through the relay instead gets a fresh `noncePrefix` there: on the relay it is part of the encryption nonce and
+must never be used for two uploads. `type` is `file` or `text`. `offer` and `put` may carry `thumb`: b64url of a small JPEG or PNG
+(at most 48 KiB, 512 px) to show while the real thing is on its way.
+
+```
+PC sends:   {"kind":"put","id","type","name","size","mime","t"}  →  {"kind":"go","from":n} | {"kind":"no","why"}
+            D frames for bytes [n, size)                          →  {"kind":"saved"} | {"kind":"no","why"}
+PC fetches: {"kind":"get","id","from":n}                          →  {"kind":"go","size"} + D frames | {"kind":"no","why"}
+            {"kind":"saved"} | {"kind":"no","why"}                →
+```
+- `from` is how much the receiver already has from an interrupted try; the sender continues there.
+- The receiver counts the bytes itself: more than `size`, or an end before it, is a failure and never a saved file.
+- A receiver may take its time (asking first, paused, writing to disk): it just doesn't read or answer. The sender
+  waits as long as the control connection is alive.
+- `{"kind":"cancel"}` from the sender, between D frames, means "throw it away". A connection that simply breaks
+  keeps the partial file for the next try.
+- `why`: `have` (already saved: counts as delivered), `declined`, `gone`, `full` (no room), `failed`.
+
+### What this protects
+Both sides prove they know the pairing secret, and everything after the handshake is encrypted and can't be changed or
+replayed. Someone on the same network can see that the two devices talk and how much, not what. As on the relay, someone who
+later gets hold of the pairing secret could read traffic they recorded earlier.

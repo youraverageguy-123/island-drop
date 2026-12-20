@@ -34,6 +34,8 @@ import android.provider.OpenableColumns
 import android.util.Size
 import app.islanddrop.core.InboxItem
 import app.islanddrop.core.IslandCrypto
+import app.islanddrop.core.Lan
+import app.islanddrop.core.LanMessage
 import app.islanddrop.core.MiniJson
 import app.islanddrop.core.Pretty
 import app.islanddrop.core.RateMeter
@@ -66,9 +68,9 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Always-on service: keeps a small WebSocket open to the relay (the PC's "new file" pushes arrive on it),
- * receives files one at a time with Pause / Decline, and sends what the user shares. Android requires a
- * foreground notification for this; it lives in the silent "Connection" channel.
+ * Always-on service: answers the PC on the same Wi-Fi (LanLink) and, if a relay is set up too, keeps a small WebSocket
+ * open to it (the PC's "new file" pushes arrive on it). Receives files with Pause / Decline, and sends what the user
+ * shares. Android requires a foreground notification for this; it lives in the silent "Connection" channel.
  */
 class IslandService : Service() {
     companion object {
@@ -104,8 +106,8 @@ class IslandService : Service() {
     private val queue = Channel<Pair<InboxItem, IslandCrypto.Meta>>(Channel.UNLIMITED)
     private val handled = ConcurrentHashMap.newKeySet<String>()        // ids queued, receiving or done
     private val waitingAccept = ConcurrentHashMap<String, Pair<InboxItem, IslandCrypto.Meta>>()
-    private val receiving = ConcurrentHashMap<String, TransferControl>()
-    private val sending = ConcurrentHashMap<String, TransferControl>()
+    internal val receiving = ConcurrentHashMap<String, TransferControl>()
+    internal val sending = ConcurrentHashMap<String, TransferControl>()
     // noncePrefixes queued, waiting for Accept or receiving: a relay listing one message under several ids
     // must not get it saved twice.
     private val activePrefixes = ConcurrentHashMap.newKeySet<String>()
@@ -123,7 +125,10 @@ class IslandService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private val busy = AtomicInteger(0)
     private val netCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) { socket?.cancel() }   // new network: reconnect at once
+        override fun onAvailable(network: Network) {
+            socket?.cancel()                      // new network: reconnect at once
+            scope.launch { lan?.networksChanged() }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -137,15 +142,21 @@ class IslandService : Service() {
         // A send that was still running when the app was killed never finished.
         runCatching {
             val history = Stores.history(this)
-            for (e in history.all()) if (e.sent && e.status == "sending") history.update(e.id) { it.copy(status = "failed") }
+            // What was kept while waiting for the PC goes on by itself (LanLink.start).
+            val kept = File(filesDir, "outbox").listFiles { f -> f.name.endsWith(".json") }.orEmpty()
+                .mapNotNull { f -> runCatching { MiniJson.parse(f.readText()).asMap()["key"] as? String }.getOrNull() }.toSet()
+            for (e in history.all()) {
+                if (!e.sent || (e.status != "sending" && e.status != "waiting")) continue
+                history.update(e.id) { it.copy(status = if (e.id in kept) "waiting" else "failed") }
+            }
         }
-        startForeground(Notices.ID_CONNECTION, Notices.connection(this, "Connecting…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        startForeground(Notices.ID_CONNECTION, Notices.connection(this, "Looking for your PC"), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(netCallback)
         // The sticky battery broadcast arrives at once with the current level, then on every change.
         val battery = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(batteryReceiver, battery, RECEIVER_NOT_EXPORTED)
         else registerReceiver(batteryReceiver, battery)
-        socketJob = scope.launch { socketLoop() }
+        scope.launch { connect() }
         // One failing receive must not end the queue (runCatching also catches Errors).
         scope.launch { for ((item, meta) in queue) runCatching { receive(item, meta) } }
         scope.launch {
@@ -174,6 +185,8 @@ class IslandService : Service() {
         runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(netCallback) }
         runCatching { unregisterReceiver(batteryReceiver) }
         stopRinging()
+        lan?.close()
+        IslandState.setLink(IslandState.Link.None)
         socket?.cancel()
         scope.cancel()
         setStatus("Not running")
@@ -183,25 +196,70 @@ class IslandService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val id = intent?.getStringExtra(EXTRA_ID)
         when (intent?.action) {
+            null -> scope.launch { connect() }             // started again: perhaps with a new pairing
             ACTION_SEND -> handleShare(intent)
             ACTION_PAUSE -> id?.let { receiving[it]?.pause() }
             ACTION_RESUME -> id?.let { receiving[it]?.resume() }
             ACTION_DECLINE -> id?.let { decline(it) }
             ACTION_ACCEPT -> id?.let { accept(it) }
-            ACTION_CANCEL_SEND -> id?.let { sending[it]?.cancel() }
+            ACTION_CANCEL_SEND -> id?.let { if (lan?.cancel(it) != true) sending[it]?.cancel() }
             ACTION_STOP_RING -> stopRinging()
             ACTION_COPY -> id?.let { key ->
                 Stores.history(this).all().firstOrNull { it.id == key }?.let { Clip.copy(this, it) }
             }
             ACTION_UNPAIR -> scope.launch {
-                pairs.load()?.relay()?.unpair()
-                pairs.clear()
+                lan?.unpair()
+                lan?.pairing?.takeIf { it.hasRelay }?.relay()?.unpair()
+                forgetPairing()
                 // The replay list is kept: noncePrefixes are random per message, so old entries never hurt a new
                 // pairing, while clearing it would let a relay replay the last 48 h after a re-pair.
                 stopSelf()
             }
         }
         return START_STICKY
+    }
+
+    @Volatile private var lan: LanLink? = null
+    @Volatile private var relayUp = false
+
+    /** Starts (or, after pairing again, replaces) the ways to the PC that this pairing has. */
+    @Synchronized
+    private fun connect() {
+        val pairing = pairs.load()
+        if (pairing == null) {
+            setStatus("Not paired")
+            stopSelf()
+            return
+        }
+        if (lan?.pairing == pairing) return
+        lan?.close()
+        socketJob?.cancel()
+        socket?.cancel()
+        relayUp = false
+        live = pairing
+        lan = LanLink(this, pairing, scope).also { it.start() }
+        linkChanged(null)
+        if (pairing.hasRelay) socketJob = scope.launch { socketLoop() }
+    }
+
+    private fun forgetPairing() {
+        pairs.clear()
+        prefs.pcName = null
+        IslandState.pairingChanged()
+    }
+
+    /** A connection came or went: what the screens and the quiet notification say. pcName: what the PC just told us. */
+    internal fun linkChanged(pcName: String?) {
+        if (pcName != null && pcName != prefs.pcName) prefs.pcName = pcName
+        val link = if (lan?.connected == true) IslandState.Link.Wifi else if (relayUp) IslandState.Link.Relay else IslandState.Link.None
+        IslandState.setLink(link)
+        val pc = prefs.pcName ?: "your PC"
+        setStatus(when (link) {
+            IslandState.Link.Wifi -> "Connected to $pc on this Wi-Fi"
+            IslandState.Link.Relay -> "Connected to $pc over the internet"
+            IslandState.Link.None -> "Looking for $pc"
+        })
+        IslandState.pairingChanged()
     }
 
     private fun setStatus(s: String) {
@@ -219,16 +277,16 @@ class IslandService : Service() {
                 stopSelf()
                 return
             }
+            if (!pairing.hasRelay) return
             val relay = pairing.relay()
-            live = pairing
             val closed = Channel<String>(1)
-            setStatus("Connecting…")
             openedAt = 0L
             socket = relay.websocket(object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     lastPong = System.currentTimeMillis()
                     openedAt = lastPong
-                    setStatus("Connected · ready for files from your PC")
+                    relayUp = true
+                    linkChanged(null)
                     requestSync()
                     sendStatus()                                   // the PC shows the battery right away
                 }
@@ -253,13 +311,14 @@ class IslandService : Service() {
             }
             val why = closed.receive()
             pinger.cancel()
+            relayUp = false
             if (why == "unpaired") {
                 setStatus("Unpaired on the PC. Pair again.")
-                pairs.clear()
+                forgetPairing()
                 stopSelf()
                 return
             }
-            setStatus("Reconnecting…")
+            linkChanged(null)
             // Back off unless the connection actually lasted: a relay that accepts and drops the socket at once
             // must not get a reconnect (and an inbox check) every 2 s forever.
             val lasted = openedAt > 0 && System.currentTimeMillis() - openedAt > 60_000L
@@ -270,7 +329,7 @@ class IslandService : Service() {
 
     /** Looks at the inbox: queues new files (or asks first), drops replays. */
     private suspend fun sync() = syncLock.withLock {
-        val pairing = pairs.load() ?: return@withLock
+        val pairing = pairs.load()?.takeIf { it.hasRelay } ?: return@withLock
         val relay = pairing.relay()
         runCatching { checkDelivered() }                 // only asks the relay while something is unconfirmed
         val items = try { relay.inbox("phone") } catch (e: Exception) { return@withLock }
@@ -296,18 +355,26 @@ class IslandService : Service() {
     // ── receiving ─────────────────────────────────────────────────────────────
     private fun askFirst(item: InboxItem, meta: IslandCrypto.Meta) {
         waitingAccept[item.id] = item to meta
-        val n = notifId(item.id)
+        askNotification(item.id, if (meta.kind == "text") "Text from your PC" else "Your PC wants to send",
+            "${SafeName.of(meta.name)} · ${formatBytes(meta.size)}")
+    }
+
+    internal fun askNotification(id: String, title: String, line: String) {
+        val n = notifId(id)
         Notices.nm(this).notify(n, Notification.Builder(this, Notices.CH_INCOMING)
             .setSmallIcon(R.drawable.ic_stat_island)
-            .setContentTitle(if (meta.kind == "text") "Text from your PC" else "Your PC wants to send")
-            .setContentText("${SafeName.of(meta.name)} · ${formatBytes(meta.size)}")
-            .addAction(Notification.Action.Builder(null, "Accept", Notices.serviceAction(this, ACTION_ACCEPT, item.id, n * 10 + 1)).build())
-            .addAction(Notification.Action.Builder(null, "Decline", Notices.serviceAction(this, ACTION_DECLINE, item.id, n * 10 + 2)).build())
+            .setContentTitle(title)
+            .setContentText(line)
+            .addAction(Notification.Action.Builder(null, "Accept", Notices.serviceAction(this, ACTION_ACCEPT, id, n * 10 + 1)).build())
+            .addAction(Notification.Action.Builder(null, "Decline", Notices.serviceAction(this, ACTION_DECLINE, id, n * 10 + 2)).build())
             .setCategory(Notification.CATEGORY_MESSAGE)
             .build())
     }
 
+    internal fun dropNotification(id: String) = Notices.nm(this).cancel(notifId(id))
+
     private fun accept(id: String) {
+        if (lan?.answer(id, true) == true) return
         val pending = waitingAccept.remove(id) ?: return
         queue.trySend(pending)
     }
@@ -315,6 +382,7 @@ class IslandService : Service() {
     private fun decline(id: String) {
         val running = receiving[id]
         if (running != null) { running.cancel(); return }    // receive() cleans up
+        if (lan?.answer(id, false) == true) return
         val pending = waitingAccept.remove(id)
         Notices.nm(this).cancel(notifId(id))
         scope.launch {
@@ -329,7 +397,7 @@ class IslandService : Service() {
     }
 
     private val notifMap = ConcurrentHashMap<String, Int>()
-    private fun notifId(id: String) = notifMap.getOrPut(id) { notifIds.incrementAndGet() }
+    internal fun notifId(id: String) = notifMap.getOrPut(id) { notifIds.incrementAndGet() }
 
     private fun receive(item: InboxItem, meta: IslandCrypto.Meta) {
         try {
@@ -435,7 +503,7 @@ class IslandService : Service() {
         }
     }
 
-    private fun remember(e: ReceivedHistory.Entry) {
+    internal fun remember(e: ReceivedHistory.Entry) {
         runCatching { Stores.history(this).add(e) }
     }
 
@@ -469,108 +537,58 @@ class IslandService : Service() {
         val bytes = text.toByteArray(Charsets.UTF_8)
         val isUrl = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE).matches(text.trim())
         send(pairing, if (isUrl) "shared-link.txt" else "shared-text.txt", if (isUrl) "text/uri-list" else "text/plain",
-            "text", bytes.size.toLong(), text, batch, index) { bytes.inputStream() }
+            bytes.size.toLong(), text, batch, index, SendSource.Bytes(bytes))
     }
 
     private fun sendShared(pairing: PairStore.Pairing, file: ShareHandoff.Item, batch: String?, index: Int) {
-        var temp: File? = null
+        if (file.size >= 0) {
+            val thumb = Thumb.of(file)                             // first: it reads from the same file
+            send(pairing, file.name, file.mime, file.size, null, batch, index, SendSource.Shared(file), thumb)
+            return
+        }
+        // A stream of unknown length (e.g. a cloud photo): copy it first, the PC wants to know how big it is.
+        val temp = File.createTempFile("share", ".bin", cacheDir)
         try {
-            var size = file.size
-            if (size < 0) {
-                // A stream of unknown length (e.g. a cloud photo): copy it first so the relay knows how big it is.
-                val t = File.createTempFile("share", ".bin", cacheDir)
-                temp = t
-                file.fd.createInputStream().use { i -> t.outputStream().use { i.copyTo(it) } }
-                size = t.length()
-            }
-            send(pairing, file.name, file.mime, "file", size, null, batch, index) { temp?.inputStream() ?: file.fd.createInputStream() }
+            file.fd.createInputStream().use { i -> temp.outputStream().use { i.copyTo(it) } }
+        } catch (e: Exception) {
+            temp.delete()
+            throw e
         } finally {
             file.close()
-            temp?.delete()
         }
+        send(pairing, file.name, file.mime, temp.length(), null, batch, index, SendSource.Kept(temp))
     }
 
-    private fun send(pairing: PairStore.Pairing, name: String, mime: String, kind: String, size: Long, text: String? = null,
-                     batch: String? = null, index: Int = -1, open: () -> InputStream) {
-        val key = "send-${System.nanoTime()}"
-        val control = TransferControl()
-        sending[key] = control
-        val rate = RateMeter()
-        val main = Handler(Looper.getMainLooper())
-        IslandState.transfer(key) { IslandState.Transfer(key, batch, if (kind == "text") (text ?: name).take(80) else name, mime,
-            outgoing = true, total = size, index = index) }
-        fun ended(phase: IslandState.Phase, message: String? = null) {
-            IslandState.transfer(key) { it?.copy(phase = phase, message = message, done = if (phase == IslandState.Phase.Done) size else it.done) }
-            IslandState.transfers.value[key]?.let { IslandState.batchResult(it) }
-            main.postDelayed({ IslandState.remove(key) }, 5_000)
-        }
-        // In the list right away as "Sending…", then "Waiting for the PC", then "Delivered" once the PC has it.
-        val history = Stores.history(this)
-        runCatching {
-            history.add(ReceivedHistory.Entry(key, name, size, mime, System.currentTimeMillis(), null, null,
-                text?.take(ReceivedHistory.TEXT_MAX), dir = "out", status = "sending"))
-        }
-        fun mark(status: String, msgId: String? = null) {
-            runCatching { history.update(key) { it.copy(status = status, msgId = msgId ?: it.msgId) } }
-        }
-        val n = notifIds.incrementAndGet()
-        val nm = Notices.nm(this)
-        fun post(text: String, fraction: Float, ongoing: Boolean) {
-            val b = Notification.Builder(this, Notices.CH_ACTIVITY)
-                .setSmallIcon(R.drawable.ic_stat_island)
-                .setContentTitle(name)
-                .setContentText(text)
-                .setContentIntent(Notices.openApp(this))
-                .setOnlyAlertOnce(true)
-                .setOngoing(ongoing)
-            if (ongoing) {
-                b.setProgress(1000, (fraction * 1000).toInt(), false)
-                b.addAction(Notification.Action.Builder(null, "Cancel", Notices.serviceAction(this, ACTION_CANCEL_SEND, key, n)).build())
-            } else {
-                b.setTimeoutAfter(6_000)
-            }
-            nm.notify(n, b.build())
-        }
+    /** Straight to the PC when it's on this Wi-Fi; through the relay when it isn't and there is one; otherwise it waits. */
+    private fun send(pairing: PairStore.Pairing, name: String, mime: String, size: Long, text: String?, batch: String?,
+                     index: Int, source: SendSource, thumb: ByteArray? = null) {
+        connect()
+        val ui = SendUi(this, "send-${System.nanoTime()}", name, mime, size, text, batch, index)
+        ui.added()
+        val message = LanMessage(Lan.newId(), text != null, name, size, mime, System.currentTimeMillis(), thumb)
+        val link = lan
+        if (link != null && (link.connected || !pairing.hasRelay)) link.send(message, source, ui)
+        else sendThroughRelay(pairing, message, ui, source)
+    }
+
+    internal fun sendThroughRelay(pairing: PairStore.Pairing, m: LanMessage, ui: SendUi, source: SendSource) {
         holdAwake(true)
-        var lastPost = 0L
         try {
-            post("Sending to your PC…", 0f, true)
-            val msgId = open().use { input ->
-                Transfers.send(pairing.relay(), pairing.keys.encKey, input, size, kind, name, mime, { sent, total, waiting ->
-                    val now = System.currentTimeMillis()
-                    rate.add(now, sent)
-                    if (now - lastPost > 500 || sent == total) {
-                        lastPost = now
-                        val pct = if (total > 0) (sent * 100 / total) else 100
-                        val speed = Pretty.progressLine(rate.bytesPerSec, rate.secondsLeft(sent, total))
-                        IslandState.transfer(key) {
-                            it?.copy(done = sent, bytesPerSec = rate.bytesPerSec, secondsLeft = rate.secondsLeft(sent, total),
-                                phase = if (waiting) IslandState.Phase.Waiting else IslandState.Phase.Running)
-                        }
-                        post(if (waiting) "$pct% · waiting for the PC to catch up"
-                             else listOf("Sending to your PC · $pct%", speed).filter { it.isNotEmpty() }.joinToString(" · "),
-                            if (total > 0) sent.toFloat() / total else 1f, true)
-                    }
-                }, control)
+            ui.sending()
+            val input = source.open(0) ?: throw java.io.IOException("Can't read it any more")
+            val msgId = input.use {
+                Transfers.send(pairing.relay(), pairing.keys.encKey, it, m.size, if (m.isText) "text" else "file", m.name, m.mime,
+                    { sent, _, waiting -> ui.progress(sent, waiting) }, ui.control)
             }
-            post("Sent to your PC ✓", 1f, false)
-            mark("sent", msgId)
-            ended(IslandState.Phase.Done)
+            ui.onRelay(msgId)
             // The PC says "received" over the socket; if that was missed, look at its inbox a little later.
             scope.launch { delay(20_000L); checkDelivered() }
             scope.launch { delay(3 * 60_000L); checkDelivered() }
         } catch (e: Exception) {
-            val cancelled = e is TransferError && e.code == "declined"
-            val msg = when {
-                cancelled -> "Cancelled"
-                e is RelayError && e.status == 401 -> "This phone is no longer paired"
-                else -> "Couldn't send: ${e.message}"
-            }
-            post(msg, 0f, false)
-            mark(if (cancelled) "cancelled" else "failed")
-            ended(if (cancelled) IslandState.Phase.Cancelled else IslandState.Phase.Failed, msg)
+            if (e is TransferError && e.code == "declined") ui.cancelled()
+            else ui.failed(if (e is RelayError && e.status == 401) "This phone is no longer paired" else e.message ?: "no connection")
         } finally {
-            sending.remove(key)
+            runCatching { source.close() }
             holdAwake(false)
         }
     }
@@ -605,7 +623,7 @@ class IslandService : Service() {
     }
 
     @Synchronized
-    private fun sendStatus() {
+    internal fun sendStatus() {
         if (batteryLevel < 0) return
         if (sendSignal("status", mapOf("battery" to batteryLevel, "charging" to batteryCharging, "name" to deviceName()))) {
             sentLevel = batteryLevel
@@ -614,12 +632,13 @@ class IslandService : Service() {
         }
     }
 
-    private fun deviceName(): String =
+    internal fun deviceName(): String =
         runCatching { android.provider.Settings.Global.getString(contentResolver, android.provider.Settings.Global.DEVICE_NAME) }
             .getOrNull()?.takeIf { it.isNotBlank() } ?: Build.MODEL
 
-    /** Over the live socket only: a signal for a PC that isn't connected is simply lost. */
+    /** Over a live connection only: a signal for a PC that isn't connected is simply lost. */
     private fun sendSignal(kind: String, fields: Map<String, Any?> = emptyMap()): Boolean {
+        if (lan?.tell(kind, fields) == true) return true
         val pairing = live ?: return false
         val ws = socket ?: return false
         if (openedAt == 0L) return false
@@ -632,14 +651,24 @@ class IslandService : Service() {
         val data = runCatching { MiniJson.parse(text).asMap()["data"] as? String }.getOrNull() ?: return
         val s = runCatching { IslandCrypto.decryptSignal(pairing.keys.encKey, data, "phone") }.getOrNull() ?: return
         if (!signalSeen.add(s.n)) return                          // the relay replaying a signal
-        when (s.kind) {
-            "received" -> (s.body["id"] as? String)?.let { markDelivered(setOf(it)) }
+        onSignal(s.kind, s.body, s.t)
+    }
+
+    /** t: the PC's clock when it was sent, or null when it came over the Wi-Fi connection (nobody can replay those). */
+    internal fun onSignal(kind: String, body: Map<String, Any?>, t: Long?) {
+        when (kind) {
+            "received" -> (body["id"] as? String)?.let { markDelivered(setOf(it)) }
             "status-request" -> sendStatus()
             "ring" -> startRinging()
             "ring-stop" -> stopRinging()
             "open-spotify" -> main.post { wakeSpotify() }
             "open-spotify-app" -> main.post { openSpotify() }
-            "clipboard" -> (s.body["text"] as? String)?.let { syncedClipboard(it, s.t) }
+            "clipboard" -> (body["text"] as? String)?.let { syncedClipboard(it, t) }
+            "unpair" -> if (t == null) {
+                setStatus("Unpaired on the PC. Pair again.")
+                forgetPairing()
+                stopSelf()
+            }
         }
     }
 
@@ -698,13 +727,13 @@ class IslandService : Service() {
      * (a relay holding back or replaying a signal can't put old text back), at most one write every 2 s. Android 13+
      * shows its own "copied" preview; before that a quiet notification is the only sign it happened.
      */
-    private fun syncedClipboard(text: String, t: Long) {
+    private fun syncedClipboard(text: String, t: Long?) {
         if (!prefs.clipboardSync || text.isEmpty() || text.length > 4000) return
-        if (t <= prefs.lastClipboardT) return
+        if (t != null && t <= prefs.lastClipboardT) return
         val now = System.currentTimeMillis()
         if (now - lastClipboardWrite in 0 until 2_000L) return
         lastClipboardWrite = now
-        prefs.lastClipboardT = t
+        if (t != null) prefs.lastClipboardT = t
         runCatching {
             getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("From your PC", text))
         }.onSuccess {
@@ -739,7 +768,7 @@ class IslandService : Service() {
     private fun checkDelivered() {
         val pending = Stores.history(this).all().filter { it.sent && it.status == "sent" && it.msgId != null }
         if (pending.isEmpty()) return
-        val pairing = pairs.load() ?: return
+        val pairing = pairs.load()?.takeIf { it.hasRelay } ?: return
         val waiting = try { pairing.relay().inbox("pc").map { it.id }.toSet() } catch (e: Exception) { return }
         val now = System.currentTimeMillis()
         val history = Stores.history(this)
@@ -822,7 +851,7 @@ class IslandService : Service() {
 
     // ── keep the CPU and Wi-Fi up while something is moving ───────────────────
     @Synchronized
-    private fun holdAwake(on: Boolean) {
+    internal fun holdAwake(on: Boolean) {
         if (on) {
             if (busy.getAndIncrement() == 0) {
                 wakeLock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Island:transfer")
@@ -863,6 +892,7 @@ class ReceiveUi(
     private val meta: IslandCrypto.Meta,
     private val notifId: Int,
     private val control: TransferControl,
+    private val thumb: android.graphics.Bitmap? = null,      // came ahead of the file, to show while it arrives
 ) {
     private val nm = Notices.nm(service)
     private val sizeText = formatBytes(meta.size)
@@ -881,15 +911,20 @@ class ReceiveUi(
 
     fun start() {
         card?.show(title, name, "$sizeText · receiving", if (meta.kind == "text") "TEXT" else name.substringAfterLast('.', ""))
+        if (thumb != null) card?.thumbnail(thumb)
         post(alert = card == null)
     }
 
-    fun progress(done: Int, total: Int) {
-        fraction = if (total > 0) done.toFloat() / total else 1f
-        bytes = if (done >= total) meta.size else minOf(meta.size, done.toLong() * IslandCrypto.CHUNK)
+    /** In parts of the relay's size. */
+    fun progress(done: Int, total: Int) =
+        progressBytes(if (done >= total) meta.size else minOf(meta.size, done.toLong() * IslandCrypto.CHUNK))
+
+    fun progressBytes(done: Long) {
+        fraction = if (meta.size > 0) done.toFloat() / meta.size else 1f
+        bytes = done
         val now = System.currentTimeMillis()
         rate.add(now, bytes)
-        if (now - lastPost > 400 || done == total) { lastPost = now; refresh() }
+        if (now - lastPost > 400 || done == meta.size) { lastPost = now; refresh() }
     }
 
     private fun line(): String =
@@ -921,6 +956,7 @@ class ReceiveUi(
                 Notices.serviceAction(service, if (control.paused) IslandService.ACTION_RESUME else IslandService.ACTION_PAUSE, id, notifId * 10 + 1)).build())
             .addAction(Notification.Action.Builder(null, "Decline",
                 Notices.serviceAction(service, IslandService.ACTION_DECLINE, id, notifId * 10 + 2)).build())
+        if (thumb != null) b.setLargeIcon(thumb)
         nm.notify(notifId, b.build())
     }
 

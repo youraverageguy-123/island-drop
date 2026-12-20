@@ -27,6 +27,7 @@ object Island {
     val Accent = Color(0xFF4CC9F0)
     val OnAccent = Color(0xFF031018)
     val Green = Color(0xFF30D158)
+    val OnGreen = Color(0xFF04210C)
     val Orange = Color(0xFFFF9F0A)
     val Red = Color(0xFFFF453A)
 
@@ -63,6 +64,7 @@ private val scheme = darkColorScheme(
 
 private val type = Typography(
     displaySmall = TextStyle(fontSize = 34.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp),
+    headlineMedium = TextStyle(fontSize = 28.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp),
     headlineSmall = TextStyle(fontSize = 24.sp, fontWeight = FontWeight.Bold),
     titleLarge = TextStyle(fontSize = 20.sp, fontWeight = FontWeight.Bold),
     titleMedium = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.SemiBold),

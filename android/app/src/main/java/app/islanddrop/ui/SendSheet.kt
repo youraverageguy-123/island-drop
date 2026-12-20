@@ -58,7 +58,8 @@ fun SendSheet(batch: String?, items: List<Outgoing>, refused: Int, close: () -> 
     val batches by IslandState.batches.collectAsStateWithLifecycle()
     val live = transfers.values.filter { batch != null && it.batch == batch }.associateBy { it.index }
     val ended = (if (batch == null) null else batches[batch]) ?: emptyMap()
-    fun stateOf(i: Int): IslandState.Transfer? = ended[i] ?: live[i]
+    // "Waiting for the PC" isn't an end: once it goes after all, the live state counts.
+    fun stateOf(i: Int): IslandState.Transfer? = ended[i]?.takeIf { it.phase != IslandState.Phase.Waiting || live[i] == null } ?: live[i]
     val dismiss: () -> Unit = { scope.launch { sheet.hide() }.invokeOnCompletion { close() } }
 
     val total = items.sumOf { maxOf(0L, it.size) }.coerceAtLeast(1)
@@ -71,10 +72,11 @@ fun SendSheet(batch: String?, items: List<Outgoing>, refused: Int, close: () -> 
             else -> t.done
         }
     }
-    val allDone = batch != null && items.isNotEmpty() && items.indices.all { ended[it] != null }
+    val allDone = batch != null && items.isNotEmpty() && items.indices.all { stateOf(it)?.let { t -> t.finished || t.phase == IslandState.Phase.Waiting && ended[it] === t } == true }
+    val later = items.indices.count { stateOf(it)?.phase == IslandState.Phase.Waiting }
     val failed = ended.values.count { it.phase == IslandState.Phase.Failed || it.phase == IslandState.Phase.Cancelled }
     LaunchedEffect(allDone, failed) {
-        if (allDone && failed == 0) { delay(1300); dismiss() }
+        if (allDone && failed == 0) { delay(if (later > 0) 2600 else 1300); dismiss() }
     }
     val count = "${items.size} item${if (items.size == 1) "" else "s"}"
 
@@ -83,6 +85,7 @@ fun SendSheet(batch: String?, items: List<Outgoing>, refused: Int, close: () -> 
             Text(
                 when {
                     batch == null -> "Getting it ready…"
+                    allDone && failed == 0 && later > 0 -> "Saved for your PC"
                     allDone && failed == 0 -> "Sent to your PC ✓"
                     allDone -> "Finished with problems"
                     else -> "Sending to your PC"
@@ -91,6 +94,7 @@ fun SendSheet(batch: String?, items: List<Outgoing>, refused: Int, close: () -> 
             )
             val line = when {
                 batch == null -> "Opening what you shared"
+                allDone && failed == 0 && later > 0 -> "It isn't on this Wi-Fi. This sends by itself when it's back."
                 allDone -> if (failed > 0) "$failed of ${items.size} didn't go" else count
                 running != null && running.phase == IslandState.Phase.Waiting -> "Waiting for the PC to catch up"
                 running != null -> listOf("$count · ${Pretty.bytes(total)}", Pretty.progressLine(running.bytesPerSec, running.secondsLeft))
@@ -105,7 +109,7 @@ fun SendSheet(batch: String?, items: List<Outgoing>, refused: Int, close: () -> 
             } else {
                 LinearProgressIndicator(
                     progress = { if (allDone) 1f else (doneBytes.toFloat() / total).coerceIn(0f, 1f) },
-                    color = if (allDone && failed == 0) Island.Green else Island.Accent, trackColor = Island.Raised2,
+                    color = if (allDone && failed == 0 && later == 0) Island.Green else Island.Accent, trackColor = Island.Raised2,
                     modifier = Modifier.fillMaxWidth().height(6.dp).clip(Island.Pill), drawStopIndicator = {}, gapSize = 0.dp,
                 )
             }
