@@ -232,6 +232,7 @@ class IslandService : Service() {
             return
         }
         if (lan?.pairing == pairing) return
+        lan?.takeIf { it.pairing.pairId != pairing.pairId }?.discard()
         lan?.close()
         socketJob?.cancel()
         socket?.cancel()
@@ -244,6 +245,13 @@ class IslandService : Service() {
 
     private fun forgetPairing() {
         pairs.clear()
+        lan?.discard()
+        // Kept for that PC by an earlier run of the app.
+        for (card in java.io.File(filesDir, "outbox").listFiles { f -> f.name.endsWith(".json") }.orEmpty()) {
+            val key = runCatching { MiniJson.parse(card.readText()).asMap()["key"] as? String }.getOrNull() ?: continue
+            Stores.history(this).update(key) { if (it.status == "waiting") it.copy(status = "failed") else it }
+        }
+        java.io.File(filesDir, "outbox").listFiles().orEmpty().forEach { it.delete() }
         prefs.pcName = null
         IslandState.pairingChanged()
     }

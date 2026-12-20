@@ -110,7 +110,7 @@ class LanLink(private val service: IslandService, val pairing: PairStore.Pairing
         server.rejoin()
         service.linkChanged(null)
         useRelayIfAway()
-        scope.launch { delay(5_000L); if (!connected) items().forEach { it.keep() } }
+        scope.launch { delay(5_000L); if (!connected && !closed) items().forEach { it.keep() } }
     }
 
     override fun message(kind: String, fields: Map<String, Any?>) {
@@ -210,7 +210,7 @@ class LanLink(private val service: IslandService, val pairing: PairStore.Pairing
             runCatching {
                 source.open(0)!!.use { i -> data.outputStream().use { o -> i.copyTo(o, 256 * 1024) } }
                 if (data.length() != message.size) throw IOException("changed while copying")
-                card.writeText(MiniJson.write(message.fields() + mapOf("key" to ui.key)))
+                card.writeText(MiniJson.write(message.fields() + mapOf("key" to ui.key, "pair" to pairing.pairId)))
                 runCatching { source.close() }
                 source = SendSource.Kept(data)
             }.onFailure { card.delete(); data.delete() }
@@ -223,7 +223,8 @@ class LanLink(private val service: IslandService, val pairing: PairStore.Pairing
         val data = File(outDir, card.name.removeSuffix(".json"))
         val key = m?.get("key") as? String
         val known = key != null && Stores.history(service).all().any { it.id == key && it.status == "waiting" }
-        if (message == null || message.id != data.name || !known || data.length() != message.size) {
+        if (message == null || message.id != data.name || !known || data.length() != message.size || m["pair"] != pairing.pairId) {
+            if (known) Stores.history(service).update(key!!) { it.copy(status = "failed") }   // e.g. meant for another PC
             card.delete()
             data.delete()
             return
@@ -368,6 +369,14 @@ class LanLink(private val service: IslandService, val pairing: PairStore.Pairing
     fun unpair() {
         for (item in items()) item.over { item.ui.failed("Unpaired") }
         if (tell("unpair")) Thread.sleep(400)
+    }
+
+    /** This PC is gone for good: nothing meant for it may reach the next one. */
+    fun discard() {
+        for (item in items()) {
+            item.ui.control.cancel()
+            item.over { item.ui.failed("This PC was disconnected") }
+        }
     }
 
     override fun close() {

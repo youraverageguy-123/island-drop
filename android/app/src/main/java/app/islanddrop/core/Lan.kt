@@ -107,10 +107,10 @@ class LanChannel private constructor(private val socket: Socket, readKey: ByteAr
      * `waiting` runs about once a second while nothing arrives and may throw to give up.
      */
     fun read(waiting: (Long) -> Unit): Map<String, Any?>? {
-        fill(input, frame, 4, waiting)
+        fill(input, frame, 4, waiting = waiting)
         val len = ByteBuffer.wrap(frame, 0, 4).int
         if (len < 1 + IslandCrypto.TAG || len > Lan.MAX_FRAME) throw IOException("bad frame")
-        fill(input, frame, len, waiting)
+        fill(input, frame, len, waiting = waiting)
         opener.init(Cipher.DECRYPT_MODE, readKey, nonce(readCount++))
         val n = try { opener.doFinal(frame, 0, len, data, 0) } catch (e: Exception) { throw IOException("frame failed its check") }
         dataLength = n - 1
@@ -160,11 +160,15 @@ class LanChannel private constructor(private val socket: Socket, readKey: ByteAr
     override fun close() { runCatching { socket.close() } }
 
     companion object {
-        /** Fills buf[0 until len], calling `waiting(ms without a byte)` about once a second while nothing comes. */
-        private fun fill(input: InputStream, buf: ByteArray, len: Int, waiting: (Long) -> Unit) {
+        /**
+         * Fills buf[0 until len], calling `waiting(ms without a byte)` about once a second while nothing comes.
+         * `deadline` (System.nanoTime) holds however the bytes trickle in.
+         */
+        private fun fill(input: InputStream, buf: ByteArray, len: Int, deadline: Long? = null, waiting: (Long) -> Unit) {
             var got = 0
             var since = System.nanoTime()
             while (got < len) {
+                if (deadline != null && System.nanoTime() - deadline > 0) throw IOException("too slow")
                 val r = try { input.read(buf, got, len - got) } catch (e: SocketTimeoutException) {
                     waiting((System.nanoTime() - since) / 1_000_000)
                     continue
@@ -180,15 +184,14 @@ class LanChannel private constructor(private val socket: Socket, readKey: ByteAr
             socket.soTimeout = 1_000
             socket.tcpNoDelay = true
             val deadline = System.nanoTime() + 10_000_000_000L
-            val late = { _: Long -> if (System.nanoTime() > deadline) throw IOException("too slow") }
             val hello = ByteArray(36)
-            fill(socket.getInputStream(), hello, 36, late)
+            fill(socket.getInputStream(), hello, 36, deadline) {}
             if (!hello.copyOf(4).contentEquals("ISL1".toByteArray(Charsets.US_ASCII))) return null
             val np = hello.copyOfRange(4, 36)
             val nq = IslandCrypto.randomBytes(32)
             socket.getOutputStream().write(nq + Lan.tag(key, "phone", np, nq))
             val proof = ByteArray(32)
-            fill(socket.getInputStream(), proof, 32, late)
+            fill(socket.getInputStream(), proof, 32, deadline) {}
             if (!MessageDigest.isEqual(proof, Lan.tag(key, "pc", np, nq))) return null
             return LanChannel(socket, readKey = Lan.tag(key, "to-phone", np, nq), writeKey = Lan.tag(key, "to-pc", np, nq))
         }
@@ -255,7 +258,8 @@ class LanServer(private val key: ByteArray, private val name: () -> String, priv
     @Volatile private var control: LanChannel? = null
     @Volatile private var udp: MulticastSocket? = null
     private var tcp: ServerSocket? = null
-    private val connections = AtomicInteger()
+    private val connections = AtomicInteger()             // of our PC
+    private val strangers = LinkedHashSet<Socket>()       // not proved yet, oldest first
     private val threads = Executors.newCachedThreadPool { r -> Thread(r, "island-lan").apply { isDaemon = true } }
     private val writer = Executors.newSingleThreadExecutor { r -> Thread(r, "island-lan-send").apply { isDaemon = true } }
     private val open = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<Socket, Boolean>())
@@ -274,18 +278,33 @@ class LanServer(private val key: ByteArray, private val name: () -> String, priv
         threads.execute {
             while (!closed) {
                 val s = try { server.accept() } catch (e: IOException) { if (closed) return@execute; Thread.sleep(200); continue }
-                if (connections.incrementAndGet() > MAX_CONNECTIONS) { connections.decrementAndGet(); runCatching { s.close() }; continue }
                 open.add(s)
+                letIn(s)
                 threads.execute {
                     try { serve(s) } catch (_: Exception) { } finally {
                         open.remove(s)
-                        connections.decrementAndGet()
+                        synchronized(strangers) { strangers.remove(s) }
                         runCatching { s.close() }
                     }
                 }
             }
         }
         threads.execute { answerQuestions(server.localPort) }
+    }
+
+    /**
+     * Anyone on this Wi-Fi can open connections. Those that haven't proved they know the secret get a few places of their
+     * own, and the oldest makes room for a new one, so they can't keep the PC out.
+     */
+    private fun letIn(s: Socket) {
+        val out = synchronized(strangers) {
+            strangers.add(s)
+            val neighbours = strangers.filter { it.inetAddress == s.inetAddress }
+            val oldest = if (neighbours.size > MAX_STRANGERS_EACH) neighbours.first()
+                else if (strangers.size > MAX_STRANGERS) strangers.first() else null
+            oldest?.also { strangers.remove(it) }
+        }
+        runCatching { out?.close() }
     }
 
     private fun listen(p: Int) = ServerSocket().apply {
@@ -331,6 +350,12 @@ class LanServer(private val key: ByteArray, private val name: () -> String, priv
 
     private fun serve(s: Socket) {
         val ch = LanChannel.accept(s, key) ?: return
+        synchronized(strangers) { strangers.remove(s) }
+        if (connections.incrementAndGet() > MAX_CONNECTIONS) { connections.decrementAndGet(); return }
+        try { serve(ch) } finally { connections.decrementAndGet() }
+    }
+
+    private fun serve(ch: LanChannel) {
         val first = ch.read { if (it > 10_000) throw IOException("too slow") } ?: return
         when (first["kind"]) {
             "control" -> control(ch)
@@ -432,5 +457,9 @@ class LanServer(private val key: ByteArray, private val name: () -> String, priv
         writer.shutdown()
     }
 
-    private companion object { const val MAX_CONNECTIONS = 16 }
+    private companion object { 
+        const val MAX_CONNECTIONS = 16
+        const val MAX_STRANGERS = 16
+        const val MAX_STRANGERS_EACH = 4
+    }
 }

@@ -72,6 +72,78 @@ class LanTest {
         assertTrue(events.isEmpty())
     }
 
+    /** A caller that knows the secret unless told otherwise, speaking raw bytes. */
+    private inner class Raw(key: ByteArray = this@LanTest.key, label: String = "pc") {
+        val s = java.net.Socket(loopback, port).apply { soTimeout = 15_000 }
+        private val np = IslandCrypto.randomBytes(32)
+        private val nq: ByteArray
+        private var count = 0L
+        init {
+            s.getOutputStream().write("ISL1".toByteArray() + np)
+            nq = s.getInputStream().readNBytes(64).copyOf(32)
+            s.getOutputStream().write(Lan.tag(key, label, np, nq))
+        }
+        private val seal = javax.crypto.spec.SecretKeySpec(Lan.tag(key, "to-phone", np, nq), "AES")
+        fun frame(text: String): ByteArray {
+            val c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(1, seal, javax.crypto.spec.GCMParameterSpec(128, java.nio.ByteBuffer.allocate(12).putInt(0).putLong(count++).array()))
+            val sealed = c.doFinal(text.toByteArray())
+            return java.nio.ByteBuffer.allocate(4).putInt(sealed.size).array() + sealed
+        }
+        fun send(b: ByteArray) = s.getOutputStream().write(b)
+        /** True once the phone hung up. */
+        fun hungUp(): Boolean = try { while (s.getInputStream().read() >= 0) Unit; true } catch (e: java.net.SocketTimeoutException) { false } catch (e: IOException) { true }
+    }
+
+    @Test fun `hostile callers are hung up on, and nothing reaches the app`() {
+        val put = """J{"kind":"put","id":"abcdefghijk","type":"file","name":"a","size":1000}"""
+        val got = ByteArrayOutputStream()
+        onPut = { _, p -> try { p.receive(0, {}) { b, off, n -> got.write(b, off, n) }; p.saved(); events.add("saved") } catch (_: IOException) { } catch (_: TransferError) { } }
+        val half = "D" + "a".repeat(500)
+        val attacks = mapOf<String, (Raw) -> Unit>(
+            "changed on the way" to { r -> r.send(r.frame(put).also { it[30] = (it[30].toInt() xor 1).toByte() }) },
+            "2 GB frame" to { r -> r.send(byteArrayOf(127, -1, -1, -1)) },
+            "negative length" to { r -> r.send(byteArrayOf(-1, -1, -1, -1)) },
+            "too short" to { r -> r.send(byteArrayOf(0, 0, 0, 3, 1, 2, 3)) },
+            "sent twice" to { r -> r.send(r.frame(put)); val f = r.frame(half); r.send(f); r.send(f) },
+            "swapped" to { r -> r.send(r.frame(put)); val a = r.frame(half); r.send(r.frame(half)); r.send(a) },
+            "more than promised" to { r -> r.send(r.frame(put)); r.send(r.frame("D" + "a".repeat(1001))) },
+            "empty piece" to { r -> r.send(r.frame(put)); r.send(r.frame("D")) },
+            "endless nesting" to { r -> r.send(r.frame("J" + "[".repeat(900_000))) },
+            "unknown type" to { r -> r.send(r.frame("X")) },
+            "odd id" to { r -> r.send(r.frame("""J{"kind":"get","id":"../../a","from":0}""")) },
+            "negative start" to { r -> r.send(r.frame("""J{"kind":"get","id":"abcdefghijk","from":-5}""")) },
+        )
+        for ((name, attack) in attacks) {
+            val r = Raw()
+            runCatching { attack(r) }
+            assertTrue(name, r.hungUp())
+        }
+        assertTrue("wrong key", Raw(IslandCrypto.randomBytes(32)).hungUp())
+        assertTrue("our own label sent back", Raw(label = "phone").hungUp())
+        assertTrue("$events", events.isEmpty())
+        val r = Raw()                                              // and a well-behaved one still works
+        r.send(r.frame(put)); r.send(r.frame(half)); r.send(r.frame(half))
+        for (i in 0 until 40) if (events.isEmpty()) Thread.sleep(50)
+        assertEquals(listOf("saved"), events)
+    }
+
+    @Test fun `strangers holding connections can't keep the PC out`() {
+        onPut = { _, put -> put.receive(0, {}) { _, _, _ -> }; put.saved() }
+        val silent = List(60) { java.net.Socket(loopback, port) }
+        assertTrue(pc("put", Lan.newId(), "1000", "a.bin").startsWith("result=ok"))
+        Thread.sleep(300)
+        val open = silent.count { it.soTimeout = 20; try { it.getInputStream().read() >= 0 } catch (e: java.net.SocketTimeoutException) { true } catch (e: IOException) { false } }
+        assertTrue("$open still open", open <= 4)
+        silent.forEach { it.close() }
+
+        val drip = java.net.Socket(loopback, port)                 // a byte now and then doesn't buy more time
+        val t0 = System.nanoTime()
+        runCatching { for (b in "ISL1".toByteArray() + ByteArray(31)) { drip.getOutputStream().write(b.toInt()); Thread.sleep(500) } }
+        val seconds = (System.nanoTime() - t0) / 1e9
+        assertTrue("$seconds s", seconds < 13)
+    }
+
     @Test fun `receives a file whole, then says it already has it`() {
         val id = Lan.newId()
         val size = 5_300_017L
