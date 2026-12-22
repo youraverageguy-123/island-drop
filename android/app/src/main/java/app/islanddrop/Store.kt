@@ -72,7 +72,7 @@ class Prefs(context: Context) {
         get() = p.getString("pcName", null)
         set(v) = p.edit().putString("pcName", v).apply()
 
-    /** Show the small card over the home screen (needs "Display over other apps" + "Usage access"). */
+    /** Show the island around the camera (needs "Display over other apps"). */
     var popupOnHome: Boolean
         get() = p.getBoolean("popupOnHome", true)
         set(v) = p.edit().putBoolean("popupOnHome", v).apply()
@@ -91,6 +91,11 @@ class Prefs(context: Context) {
         set(v) = p.edit().putLong("lastClipboardT", v).apply()
 
     /** Open a link from the PC in the browser straight away (needs "Display over other apps" in the background). */
+    /** The newest photos on the PC's Phone page. Only does something once photo access was given. */
+    var shelf: Boolean
+        get() = p.getBoolean("shelf", true)
+        set(v) = p.edit().putBoolean("shelf", v).apply()
+
     var openLinks: Boolean
         get() = p.getBoolean("openLinks", false)
         set(v) = p.edit().putBoolean("openLinks", v).apply()
@@ -271,6 +276,9 @@ class ReceivedHistory(private val file: File) {
 }
 
 object Stores {
+    /** Files from the PC that it may still take back. */
+    val takeBack = app.islanddrop.core.TakeBack<ReceiveUi>()
+
     @Volatile private var historyList: ReceivedHistory? = null
 
     fun history(context: Context): ReceivedHistory = historyList ?: synchronized(this) {

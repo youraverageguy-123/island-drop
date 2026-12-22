@@ -12,7 +12,8 @@ web app can't do:
   large preview, swipe left to remove (with Undo), and long-press to select several.
 - **Share → Island sends straight away** and shows a sheet with what is going, progress, speed and time left
   (close it any time; the notification keeps the progress and Cancel).
-- **Files from the PC arrive while the app is closed.** A small card pops up at the top of the **home screen**.
+- **Files from the PC arrive while the app is closed.** They come out of an island around the camera, over any app;
+  several files at once share one pill with one ring.
   Anywhere else (another app, or the lock screen) you get a heads-up notification. Both have **Pause** and
   **Decline**. Doing nothing accepts. Declining stops the transfer, deletes it from the relay, and leaves nothing
   on the phone. Tapping outside the card, or swiping it up, only hides it.
@@ -40,12 +41,12 @@ It speaks the same protocol as the PC mod and the web app. The battery and ring 
    Or, with USB debugging on: `adb install -r android\dist\Island.apk` (the same APK is in `android/dist/`).
 2. Open **Island** and tap **Scan pairing QR**. On the PC: right-click the island → **Island Drop** →
    **Show pairing code** (or **Pair phone…**).
-3. Under **Permissions**, allow all four:
+3. Under **Permissions**, allow what it lists:
    - **Notifications**: the pop-ups.
    - **Battery: Unrestricted**: otherwise Android (and Samsung's battery saver) cuts the connection while the
      phone sleeps.
-   - **Display over other apps** and **Usage access**: for the small card on the home screen. Without them you
-     get the notification instead.
+   - **Display over other apps**: for the island around the camera, over any app. Without it you get the
+     notification instead.
 4. If you used the web app before, remove its home-screen icon (or turn off its notifications), so you don't get
    two pop-ups for the same file.
 

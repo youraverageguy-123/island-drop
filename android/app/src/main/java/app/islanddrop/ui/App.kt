@@ -108,13 +108,14 @@ fun MainTabs(a: MainActivity) {
     var detail by rememberSaveable { mutableStateOf<String?>(null) }    // entry id shown in the detail sheet
     var typing by rememberSaveable { mutableStateOf(false) }
     val tabsState = rememberSaveableStateHolder()                       // each tab keeps its search, filter, scroll
+    var tray by rememberSaveable { mutableStateOf(false) }
     BackHandler(enabled = tab != Tab.Home) { tab = Tab.Home }
 
     Box(Modifier.fillMaxSize()) {
         AnimatedContent(tab, transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(120)) }, label = "tab") { t ->
             tabsState.SaveableStateProvider(t.name) {
                 when (t) {
-                    Tab.Home -> HomeTab(a, openEntry = { detail = it }, typeText = { typing = true }, showAll = { tab = Tab.History })
+                    Tab.Home -> HomeTab(a, openEntry = { detail = it }, typeText = { typing = true }, showAll = { tab = Tab.History }, openTray = { tray = true })
                     Tab.History -> HistoryTab(a, snackbar, scope, openEntry = { detail = it })
                     Tab.Settings -> SettingsTab(a)
                 }
@@ -122,6 +123,10 @@ fun MainTabs(a: MainActivity) {
         }
         NavPill(tab, { tab = it }, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 12.dp))
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 84.dp))
+    }
+    if (tray) {
+        BackHandler { tray = false }
+        TrayScreen(a) { tray = false }
     }
     detail?.let { id -> DetailSheet(a, id) { detail = null } }
     if (typing) TypeTextSheet(a) { typing = false }

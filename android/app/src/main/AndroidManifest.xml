@@ -9,18 +9,27 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Android 16: progress as a small chip next to the clock instead of a pop-up over the open app. -->
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
     <!-- Opening a received .apk hands it to Android's installer (which still asks before installing). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- "Ring my phone" from the PC vibrates along with the alarm sound. -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- The newest photos on Home and on the PC's Phone page. Asked for only when "Allow photos" is tapped. -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
 
     <queries>
+        <!-- Scan: which app is the phone's camera, to open it like its own icon does. -->
+        <intent>
+            <action android:name="android.media.action.STILL_IMAGE_CAMERA" />
+        </intent>
         <!-- Continue on phone: the PC can ask this app to start Spotify. -->
         <package android:name="com.spotify.music" />
         <intent>
@@ -95,6 +104,25 @@
             android:taskAffinity=""
             android:theme="@style/Clear" />
 
+        <!-- "Scan" on the PC: the phone's own camera app takes the photos (Island has no camera permission). -->
+        <activity
+            android:name=".ScanActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity=""
+            android:theme="@style/Sheet" />
+
+        <!-- The slideshow's clicker. -->
+        <activity
+            android:name=".ClickerActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:screenOrientation="portrait"
+            android:taskAffinity=""
+            android:theme="@style/Sheet" />
+
         <service
             android:name=".ClipTileService"
             android:exported="true"
@@ -122,6 +150,13 @@
         <provider
             android:name=".ClipProvider"
             android:authorities="app.islanddrop.clip"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <!-- The empty file the camera app fills with a scanned page, through a one-time grant. -->
+        <provider
+            android:name=".ScanProvider"
+            android:authorities="app.islanddrop.scan"
             android:exported="false"
             android:grantUriPermissions="true" />
 

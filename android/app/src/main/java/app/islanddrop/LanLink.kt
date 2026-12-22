@@ -102,10 +102,13 @@ class LanLink(private val service: IslandService, val pairing: PairStore.Pairing
         service.linkChanged(pcName)
         service.sendStatus()
         items().forEach { offer(it) }
+        service.shelf.connected()
     }
 
     override fun disconnected() {
         if (closed) return
+        service.shelf.disconnected()
+        SharedTray.disconnected()
         listenForQuestions(true)
         server.rejoin()
         service.linkChanged(null)
@@ -234,7 +237,7 @@ class LanLink(private val service: IslandService, val pairing: PairStore.Pairing
         waiting[message.id] = Item(message, SendSource.Kept(data), ui)
     }
 
-    override fun outgoing(id: String): LanServer.Outgoing? = waiting[id]
+    override fun outgoing(id: String): LanServer.Outgoing? = waiting[id] ?: service.shelf.outgoing(id)
 
     // ── receiving ─────────────────────────────────────────────────────────────
 
@@ -258,11 +261,12 @@ class LanLink(private val service: IslandService, val pairing: PairStore.Pairing
 
     override fun incoming(message: LanMessage, put: LanServer.Put) {
         if (Stores.seen(service).has(message.id)) { put.refuse("have"); return }
+        if (!message.isText && Together.refuses(message.after, message.rest)) { put.refuse("declined"); return }
         // The same file again: the PC is back after its connection broke, and the old one hasn't noticed yet.
         incoming.put(message.id, put)?.let { it.abort(); Thread.sleep(300) }
         try {
             val prefs = Prefs(service)
-            if (!prefs.autoAccept && prefs.resumeOf(resumeKey(message.id)) == null) {
+            if (!prefs.autoAccept && !SharedTray.expected(message) && prefs.resumeOf(resumeKey(message.id)) == null) {
                 when (ask(message)) {
                     null -> return
                     false -> { put.refuse("declined"); return }
@@ -281,7 +285,8 @@ class LanLink(private val service: IslandService, val pairing: PairStore.Pairing
         val name = SafeName.of(m.name)
         val meta = IslandCrypto.Meta(if (m.isText) "text" else "file", name, m.size, m.mime, m.id, m.t)
         val control = TransferControl()
-        val ui = ReceiveUi(service, m.id, name, meta, service.notifId(m.id), control, Thumb.read(m.thumb))
+        val ui = ReceiveUi(service, m.id, name, meta, service.notifId(m.id), control, Thumb.read(m.thumb),
+            if (m.isText || SharedTray.expected(m)) null else Together.join(service, m.id, m.size, m.after, m.rest, control))
         control.onChange = { ui.refresh() }
         service.receiving[m.id] = control
         service.holdAwake(true)
@@ -322,6 +327,7 @@ class LanLink(private val service: IslandService, val pairing: PairStore.Pairing
             Stores.seen(service).add(m.id, System.currentTimeMillis())
             val entry = ReceivedHistory.Entry(m.id, saver.displayName(uri) ?: name, m.size, saver.mimeFor(name, m.mime),
                 System.currentTimeMillis(), uri, saver.folderLabel(), null)
+            SharedTray.came(m, entry.id)
             service.remember(entry)                               // first: Copy (card, notification) finds it by id
             put.saved()
             ui.saved(entry, saver.folderLabel())

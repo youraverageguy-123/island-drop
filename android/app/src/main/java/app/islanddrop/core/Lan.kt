@@ -55,9 +55,9 @@ object Lan {
     }
 }
 
-/** One message on the way, as its sender describes it. `thumb`: a small picture of it, to show while it's on its way. */
+/** One message on the way, as its sender describes it. `thumb`: a small picture of it, to show while it's on its way. `after`, `rest`: how many files come right behind it, and their bytes. */
 class LanMessage(val id: String, val isText: Boolean, val name: String, val size: Long, val mime: String, val t: Long,
-                 val thumb: ByteArray? = null) {
+                 val thumb: ByteArray? = null, val after: Int = 0, val rest: Long = 0) {
     fun fields(): Map<String, Any?> = linkedMapOf<String, Any?>("id" to id, "type" to if (isText) "text" else "file", "name" to name,
         "size" to size, "mime" to mime, "t" to t).also { if (thumb != null && thumb.size <= Lan.MAX_THUMB) it["thumb"] = IslandCrypto.b64u(thumb) }
 
@@ -73,7 +73,8 @@ class LanMessage(val id: String, val isText: Boolean, val name: String, val size
             return LanMessage(id, m["type"] == "text", m["name"] as? String ?: "file", size.toLong(),
                 (m["mime"] as? String)?.take(200) ?: "application/octet-stream", t.toLong(),
                 (m["thumb"] as? String)?.takeIf { it.length <= Lan.MAX_THUMB * 4 / 3 + 4 }
-                    ?.let { runCatching { IslandCrypto.unb64u(it) }.getOrNull() }?.takeIf { it.isNotEmpty() })
+                    ?.let { runCatching { IslandCrypto.unb64u(it) }.getOrNull() }?.takeIf { it.isNotEmpty() },
+                (m["after"] as? Double)?.takeIf { it in 0.0..9999.0 }?.toInt() ?: 0, (m["rest"] as? Double)?.takeIf { it in 0.0..9.007e15 }?.toLong() ?: 0)
         }
     }
 }

@@ -18,6 +18,9 @@ object Notices {
     const val ID_RING = 2
     const val ID_UPDATE = 3
     const val ID_CLIPBOARD = 4
+    const val ID_WATCH = 8                   // "Go on with your video"
+    const val ID_CLICKER = 7                 // "You're presenting on your PC"
+    const val ID_SCAN = 6                    // "Your PC wants a scan"
     const val ID_SPOTIFY = 5                 // "Your PC wants to move music here" (Continue on phone)
 
     fun setup(context: Context) {

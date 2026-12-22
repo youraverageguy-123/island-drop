@@ -65,12 +65,26 @@ class MainActivity : ComponentActivity() {
         IslandState.pairingChanged()
     }
     private val filePicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { sendUris(it) }
+    private val trayPicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) lifecycleScope.launch {
+            val bad = withContext(Dispatchers.IO) { SharedTray.add(applicationContext, uris) }
+            if (bad > 0) Toast.makeText(this@MainActivity, if (bad == 1) "One of them can't be put on the tray" else "$bad of them can't be put on the tray", Toast.LENGTH_LONG).show()
+        }
+    }
     private val photoPicker = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(100)) { sendUris(it) }
     private val notifyPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         // After two refusals Android stops asking and answers "no" at once: send the user to the switch instead.
         if (!granted && !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)) {
             runCatching { startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)) }
         }
+        IslandState.pairingChanged()
+    }
+
+    private val photoPermission = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { answers ->
+        if (Gallery.access(this) == Gallery.Access.None && answers.isNotEmpty() && !shouldShowRequestPermissionRationale(Gallery.permissions[0])) {
+            runCatching { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) }
+        }
+        PcShelf.refresh?.invoke()
         IslandState.pairingChanged()
     }
 
@@ -146,6 +160,24 @@ class MainActivity : ComponentActivity() {
     fun pickPhotos() = runCatching {
         photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
     }
+    fun pickForTray() = runCatching { trayPicker.launch(arrayOf("*/*")) }
+    fun askForPhotos() { runCatching { photoPermission.launch(Gallery.permissions) } }
+
+    /** Sends one photo that was flicked up; its batch (to follow it), or null if it couldn't be opened. */
+    suspend fun sendPhoto(uri: Uri): String? {
+        val file = withContext(Dispatchers.IO) { ShareHandoff.open(this@MainActivity, uri) }
+        val batch = java.util.UUID.randomUUID().toString()
+        val key = file?.let { ShareHandoff.put(listOf(it)) }
+        val started = key != null && runCatching {
+            startForegroundService(Intent(this, IslandService::class.java).setAction(IslandService.ACTION_SEND)
+                .putExtra(IslandService.EXTRA_SHARE, key).putExtra(IslandService.EXTRA_BATCH, batch))
+        }.isSuccess
+        if (started) return batch
+        key?.let(ShareHandoff::take)?.forEach { it.close() }
+        Toast.makeText(this, "Island couldn't send that photo", Toast.LENGTH_SHORT).show()
+        return null
+    }
+
     fun pasteAndSend() = startActivity(Intent(this, ClipActivity::class.java))
 
     fun sendText(text: String) {
@@ -216,14 +248,12 @@ class MainActivity : ComponentActivity() {
             @Suppress("BatteryLife")
             runCatching { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))) }
         },
-        Perm("Display over other apps", "The small card on the home screen, and opening links from your PC",
+        Perm("Display over other apps", "The island around the camera, and opening links from your PC",
             Settings.canDrawOverlays(this)) {
             runCatching { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) }
         },
-        Perm("Usage access", "Lets Island tell the home screen from other apps, for the card",
-            HomeScreen.hasUsageAccess(this)) {
-            runCatching { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }
-        },
+        Perm("Photos", if (Gallery.access(this) == Gallery.Access.Some) "Only the photos you picked. Allow all for new ones to show up"
+            else "Your newest photos on Home, to flick to your PC", Gallery.access(this) == Gallery.Access.All) { askForPhotos() },
     )
 
     /** Before Android 13 there is nothing to ask for, only the switch in the system settings. */
@@ -286,6 +316,7 @@ class MainActivity : ComponentActivity() {
                 }
                 prefs.pcName = null                        // the new PC says its own name when it connects
                 IslandState.setLink(IslandState.Link.None)
+                if (pairs.load()?.pairId != p.pairId) SharedTray.forget(applicationContext)   // meant for the other PC
                 pairs.save(p)
                 // The replay list is kept on purpose: clearing it would let the relay replay the last 48 h after
                 // a re-pair (noncePrefixes are random per message, so old entries never hurt a new pairing).

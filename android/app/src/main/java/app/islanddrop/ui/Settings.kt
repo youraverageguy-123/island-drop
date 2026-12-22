@@ -33,7 +33,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.islanddrop.FileSaver
+import app.islanddrop.Gallery
 import app.islanddrop.IslandState
+import app.islanddrop.PcShelf
 import app.islanddrop.MainActivity
 import app.islanddrop.Updater
 import app.islanddrop.core.Updates
@@ -56,6 +58,7 @@ fun SettingsTab(a: MainActivity) {
     var clipSync by remember { mutableStateOf(prefs.clipboardSync) }
     var copyImages by remember { mutableStateOf(prefs.autoCopyImages) }
     var openLinks by remember { mutableStateOf(prefs.openLinks) }
+    var shelf by remember { mutableStateOf(prefs.shelf) }
     var autoUpdate by remember { mutableStateOf(prefs.autoUpdate) }
     var confirmUnpair by remember { mutableStateOf(false) }
     // Updates live in the activity, so switching tabs never stops a download.
@@ -81,7 +84,7 @@ fun SettingsTab(a: MainActivity) {
                     Spacer(Modifier.height(8.dp))
                     HorizontalDivider(color = Island.Stroke)
                     SwitchRow("Receive automatically", "You can still Pause or Decline", autoAccept) { autoAccept = it; prefs.autoAccept = it }
-                    SwitchRow("Card on the home screen", "A notification everywhere else", popup) { popup = it; prefs.popupOnHome = it }
+                    SwitchRow("Island around the camera", "Over any app. Swipe it up or aside to send it away. Off: a notification", popup) { popup = it; prefs.popupOnHome = it }
                 }
             }
             item {
@@ -96,6 +99,16 @@ fun SettingsTab(a: MainActivity) {
                     SwitchRow("Open links from my PC", if (openLinks && perms.getOrNull(2)?.ok == false)
                         "Needs “Display over other apps” below" else "Links you send from the PC open in the browser", openLinks) {
                         openLinks = it; prefs.openLinks = it
+                    }
+                }
+            }
+            item {
+                SectionLabel("Photos")
+                IslandCard {
+                    val all = Gallery.access(context) == Gallery.Access.All
+                    SwitchRow("Newest photos on my PC", if (all) "The last five on its Phone page, and new screenshots peek out. Only on this Wi-Fi"
+                        else "Needs access to all photos, below", shelf && all) {
+                        if (!all) a.askForPhotos() else { shelf = it; prefs.shelf = it; PcShelf.refresh?.invoke() }
                     }
                 }
             }

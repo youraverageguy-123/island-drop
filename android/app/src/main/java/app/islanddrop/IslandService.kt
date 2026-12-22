@@ -44,6 +44,7 @@ import app.islanddrop.core.RelayError
 import app.islanddrop.core.SafeName
 import app.islanddrop.core.SignalSeen
 import app.islanddrop.core.asMap
+import app.islanddrop.core.TakeBack
 import app.islanddrop.core.TransferControl
 import app.islanddrop.core.TransferError
 import app.islanddrop.core.Transfers
@@ -58,6 +59,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.math.abs
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -78,10 +80,12 @@ class IslandService : Service() {
         const val ACTION_PAUSE = "app.islanddrop.PAUSE"
         const val ACTION_RESUME = "app.islanddrop.RESUME"
         const val ACTION_DECLINE = "app.islanddrop.DECLINE"
+        const val ACTION_HIDE = "app.islanddrop.HIDE"
         const val ACTION_ACCEPT = "app.islanddrop.ACCEPT"
         const val ACTION_CANCEL_SEND = "app.islanddrop.CANCEL_SEND"
         const val ACTION_COPY = "app.islanddrop.COPY"
         const val ACTION_UNPAIR = "app.islanddrop.UNPAIR"
+        const val ACTION_NO_CLICKER = "app.islanddrop.NO_CLICKER"
         const val ACTION_STOP_RING = "app.islanddrop.STOP_RING"
         private const val SPOTIFY = "com.spotify.music"
         const val EXTRA_ID = "id"
@@ -107,6 +111,7 @@ class IslandService : Service() {
     private val handled = ConcurrentHashMap.newKeySet<String>()        // ids queued, receiving or done
     private val waitingAccept = ConcurrentHashMap<String, Pair<InboxItem, IslandCrypto.Meta>>()
     internal val receiving = ConcurrentHashMap<String, TransferControl>()
+    internal val hidden: MutableSet<String> = ConcurrentHashMap.newKeySet()      // their pop-up was swiped away: progress stays quiet
     internal val sending = ConcurrentHashMap<String, TransferControl>()
     // noncePrefixes queued, waiting for Accept or receiving: a relay listing one message under several ids
     // must not get it saved twice.
@@ -123,6 +128,8 @@ class IslandService : Service() {
     private lateinit var saver: FileSaver
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    internal lateinit var shelf: PcShelf
+        private set
     private val busy = AtomicInteger(0)
     private val netCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -139,6 +146,12 @@ class IslandService : Service() {
         pairs = PairStore(this)
         prefs = Prefs(this)
         saver = FileSaver(this)
+        SharedTray.attach(this)
+        shelf = PcShelf(this, prefs) { kind, fields -> lan?.tell(kind, fields) == true }
+        Clicker.tell = { kind, fields -> if (kind == "laser") lan?.tell(kind, fields) == true else sendSignal(kind, fields) }
+        Scan.tell = { id, state, pages, name ->
+            scope.launch { sendSignal("scan-state", buildMap { put("id", id); put("state", state); put("pages", pages); name?.let { put("name", it) } }) }
+        }
         // A send that was still running when the app was killed never finished.
         runCatching {
             val history = Stores.history(this)
@@ -182,6 +195,11 @@ class IslandService : Service() {
     private fun requestSync() { syncRequests.trySend(Unit) }
 
     override fun onDestroy() {
+        Scan.tell = null
+        shelf.stop()
+        SharedTray.detach()
+        Clicker.tell = null
+        Clicker.ended()
         runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(netCallback) }
         runCatching { unregisterReceiver(batteryReceiver) }
         stopRinging()
@@ -201,8 +219,10 @@ class IslandService : Service() {
             ACTION_PAUSE -> id?.let { receiving[it]?.pause() }
             ACTION_RESUME -> id?.let { receiving[it]?.resume() }
             ACTION_DECLINE -> id?.let { decline(it) }
+            ACTION_HIDE -> id?.let { hidden += it }
             ACTION_ACCEPT -> id?.let { accept(it) }
             ACTION_CANCEL_SEND -> id?.let { if (lan?.cancel(it) != true) sending[it]?.cancel() }
+            ACTION_NO_CLICKER -> Clicker.notNow(this)
             ACTION_STOP_RING -> stopRinging()
             ACTION_COPY -> id?.let { key ->
                 Stores.history(this).all().firstOrNull { it.id == key }?.let { Clip.copy(this, it) }
@@ -246,6 +266,7 @@ class IslandService : Service() {
     private fun forgetPairing() {
         pairs.clear()
         lan?.discard()
+        SharedTray.forget(this)
         // Kept for that PC by an earlier run of the app.
         for (card in java.io.File(filesDir, "outbox").listFiles { f -> f.name.endsWith(".json") }.orEmpty()) {
             val key = runCatching { MiniJson.parse(card.readText()).asMap()["key"] as? String }.getOrNull() ?: continue
@@ -548,6 +569,26 @@ class IslandService : Service() {
             bytes.size.toLong(), text, batch, index, SendSource.Bytes(bytes))
     }
 
+    internal fun tellWifi(kind: String, fields: Map<String, Any?>): Boolean = lan?.tell(kind, fields) == true
+
+    /** The PC wants something that was put on the shared tray here. */
+    internal fun sendFromTray(item: app.islanddrop.core.TrayItem) {
+        scope.launch {
+            val pairing = pairs.load() ?: return@launch
+            runCatching {
+                val file = ShareHandoff.open(this@IslandService, Uri.parse(item.uri)) ?: throw java.io.IOException("Can't read it any more")
+                sendShared(pairing, ShareHandoff.Item(item.name, item.mime, file.size, file.fd), null, -1)
+            }.onFailure {
+                Notices.nm(this@IslandService).notify(notifIds.incrementAndGet(), Notification.Builder(this@IslandService, Notices.CH_ACTIVITY)
+                    .setSmallIcon(R.drawable.ic_stat_island)
+                    .setContentTitle("Couldn't send ${item.name}")
+                    .setContentText("It was moved or deleted. Take it off the shared tray.")
+                    .setTimeoutAfter(10_000)
+                    .build())
+            }
+        }
+    }
+
     private fun sendShared(pairing: PairStore.Pairing, file: ShareHandoff.Item, batch: String?, index: Int) {
         if (file.size >= 0) {
             val thumb = Thumb.of(file)                             // first: it reads from the same file
@@ -633,11 +674,70 @@ class IslandService : Service() {
     @Synchronized
     internal fun sendStatus() {
         if (batteryLevel < 0) return
-        if (sendSignal("status", mapOf("battery" to batteryLevel, "charging" to batteryCharging, "name" to deviceName()))) {
+        if (sendSignal("status", mapOf("battery" to batteryLevel, "charging" to batteryCharging, "name" to deviceName(),
+                "can" to "take-back scan click watch tray"))) {
             sentLevel = batteryLevel
             sentCharging = batteryCharging
             sentAt = System.currentTimeMillis()
         }
+    }
+
+    /** "To phone" on a YouTube video: it opens here at the same second, or waits in a notification if the phone is locked. */
+    private fun goOnWatching(body: Map<String, Any?>) {
+        val id = (body["id"] as? String)?.takeIf { Scan.ID.matches(it) } ?: return
+        val address = app.islanddrop.core.Watch.address(body["video"], body["at"]) ?: return
+        val open = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(address)).addCategory(Intent.CATEGORY_BROWSABLE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val opened = HomeScreen.inUse(this) && android.provider.Settings.canDrawOverlays(this) && runCatching { startActivity(open) }.isSuccess
+        if (!opened) {
+            Notices.nm(this).notify(Notices.ID_WATCH, Notification.Builder(this, Notices.CH_INCOMING)
+                .setSmallIcon(R.drawable.ic_stat_island)
+                .setContentTitle("Go on with your video")
+                .setContentText("From the same second as on your PC")
+                .setContentIntent(PendingIntent.getActivity(this, 14, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+                .setAutoCancel(true)
+                .build())
+        }
+        scope.launch { sendSignal("watching", mapOf("id" to id, "state" to if (opened) "open" else "tap")) }
+    }
+
+    /** A slideshow began or ended on the PC, or it can't take clicks because another window is in front there. */
+    private fun presenting(body: Map<String, Any?>) {
+        if (body["on"] != true) {
+            Clicker.ended()
+            Clicker.notNow(this)
+        } else if (body["behind"] == true) {
+            Clicker.behind()
+        } else {
+            if (!Clicker.began((body["seconds"] as? Double)?.takeIf { it >= 0 && it < 86_400 }?.toInt() ?: 0)) return
+            Clicker.ask(this)
+            scope.launch { sendSignal("clicker", mapOf("state" to "tap")) }
+        }
+    }
+
+    /** "Scan" on the PC: straight to the camera if the phone is in use, else a notification that opens it. */
+    private fun openCamera(id: String) {
+        val open = Scan.intent(this, id).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val opened = HomeScreen.inUse(this) && android.provider.Settings.canDrawOverlays(this) && runCatching { startActivity(open) }.isSuccess
+        if (!opened) {
+            Notices.nm(this).notify(Notices.ID_SCAN, Notification.Builder(this, Notices.CH_INCOMING)
+                .setSmallIcon(R.drawable.ic_stat_island)
+                .setContentTitle("Your PC wants a scan")
+                .setContentText("Tap to open the camera")
+                .setContentIntent(PendingIntent.getActivity(this, 12, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+                .setAutoCancel(true)
+                .setTimeoutAfter(120_000L)
+                .build())
+        }
+        Scan.tell?.invoke(id, if (opened) "open" else "tap", 0, null)
+    }
+
+    /** The PC takes back a file it sent a moment ago: gone, unless it was opened or copied here already. */
+    private fun giveBack(id: String) {
+        val (answer, ui) = Stores.takeBack.ask(id, receiving.containsKey(id))
+        if (answer == TakeBack.Answer.Taken) {
+            if (ui != null) scope.launch { ui.takenBack() } else receiving[id]?.cancel()
+        }
+        sendSignal("took-back", mapOf("id" to id.take(64), "how" to answer.word))
     }
 
     internal fun deviceName(): String =
@@ -667,6 +767,11 @@ class IslandService : Service() {
         when (kind) {
             "received" -> (body["id"] as? String)?.let { markDelivered(setOf(it)) }
             "status-request" -> sendStatus()
+            "take-back" -> (body["id"] as? String)?.let { giveBack(it) }
+            "scan" -> (body["id"] as? String)?.takeIf { Scan.ID.matches(it) }?.let { main.post { openCamera(it) } }
+            "present" -> main.post { presenting(body) }
+            "watch" -> main.post { goOnWatching(body) }
+            "tray", "tray-get", "tray-drop" -> if (t == null) SharedTray.onSignal(kind, body)   // on this Wi-Fi only
             "ring" -> startRinging()
             "ring-stop" -> stopRinging()
             "open-spotify" -> main.post { wakeSpotify() }
@@ -887,8 +992,9 @@ fun formatBytes(n: Long): String {
 }
 
 /**
- * How one incoming file is shown: the small card when the home screen (or Island) is on screen, otherwise a
- * heads-up notification. Both offer Pause and Decline; doing nothing accepts. Progress, speed and time left also
+ * How one incoming file is shown: the phone's own island, over whatever is open; with the phone on its side, or
+ * without that permission, Android's live chip where the phone has it, otherwise a heads-up notification. All of them offer Pause
+ * and Decline; doing nothing accepts. Progress, speed and time left also
  * go to IslandState for the app's Home screen. Once saved: Copy / Open / Share.
  */
 private val SAFE_LINK = Regex("^https?://[A-Za-z0-9._~:/?#\\[\\]@!$&'()*+,;=%-]+$", RegexOption.IGNORE_CASE)
@@ -901,26 +1007,36 @@ class ReceiveUi(
     private val notifId: Int,
     private val control: TransferControl,
     private val thumb: android.graphics.Bitmap? = null,      // came ahead of the file, to show while it arrives
+    private val group: Together? = null,                     // one of several: they share one island
 ) {
     private val nm = Notices.nm(service)
     private val sizeText = formatBytes(meta.size)
-    private val useCard = Prefs(service).popupOnHome && HomeScreen.showCardNow(service)
-    private val card = if (useCard) PopupCard(service, { if (control.paused) control.resume() else control.pause() }, { control.cancel() }) else null
+    private val useCard = group == null && Prefs(service).popupOnHome && HomeScreen.showCardNow(service)
+    private val card = if (useCard) PhoneIsland(service, { if (control.paused) control.resume() else control.pause() }, { control.cancel() }) else null
     private val main = Handler(Looper.getMainLooper())
     private val rate = RateMeter()
     private var fraction = 0f
     private var bytes = 0L
     private var lastPost = 0L
     private val title = if (meta.kind == "text") "Text from your PC" else "From your PC"
+    private val from = "From ${Prefs(service).pcName ?: "your PC"}"
+    // With an app open: the live chip, quietly. Locked or dark, the pop-up as before.
+    private var chip = card == null && group == null && LiveChip.possible(service) && HomeScreen.inUse(service)
+    private var over = false
 
     init {
         IslandState.transfer(id) { IslandState.Transfer(id, null, name, meta.mime, outgoing = false, total = meta.size) }
     }
 
     fun start() {
-        card?.show(title, name, "$sizeText · receiving", if (meta.kind == "text") "TEXT" else name.substringAfterLast('.', ""))
-        if (thumb != null) card?.thumbnail(thumb)
-        post(alert = card == null)
+        card?.show(name, from, if (meta.kind == "text") "TEXT" else name.substringAfterLast('.', "").ifEmpty { "FILE" }.uppercase().take(4), thumb)
+        post(alert = card == null && group?.quiet(id) != true)
+        if (chip && LiveChip.known == null) main.postDelayed({
+            if (over || LiveChip.works(service, notifId) != false) return@postDelayed
+            chip = false                                  // this phone has no chip: the pop-up after all
+            nm.cancel(notifId)
+            post(alert = true)
+        }, 300)
     }
 
     /** In parts of the relay's size. */
@@ -945,19 +1061,22 @@ class ReceiveUi(
             it?.copy(done = bytes, bytesPerSec = rate.bytesPerSec, secondsLeft = rate.secondsLeft(bytes, meta.size),
                 phase = if (control.paused) IslandState.Phase.Paused else IslandState.Phase.Running)
         }
-        card?.update(line(), fraction, control.paused)
+        card?.update("${if (control.paused) "Paused" else from} · ${(fraction * 100).toInt()}%", fraction, control.paused)
+        group?.progress(id, bytes)
         post(alert = false)
     }
 
     private fun post(alert: Boolean) {
+        if (id in service.hidden) return
         // With the card on screen the notification stays quiet (it only carries the same controls).
-        val b = Notification.Builder(service, if (card != null) Notices.CH_ACTIVITY else Notices.CH_INCOMING)
+        val b = Notification.Builder(service, if (card != null || chip || group?.quiet(id) == true) Notices.CH_ACTIVITY else Notices.CH_INCOMING)
             .setSmallIcon(R.drawable.ic_stat_island)
             .setContentTitle("$title · $name")
             .setContentText(line())
             .setContentIntent(Notices.openApp(service))
             .setProgress(1000, (fraction * 1000).toInt(), false)
-            .setOngoing(true)
+            .setOngoing(chip)                                     // a chip has to be; the pop-up can be swiped away
+            .setDeleteIntent(Notices.serviceAction(service, IslandService.ACTION_HIDE, id, notifId * 10 + 6))
             .setOnlyAlertOnce(!alert)
             .setCategory(Notification.CATEGORY_PROGRESS)
             .addAction(Notification.Action.Builder(null, if (control.paused) "Resume" else "Pause",
@@ -965,16 +1084,35 @@ class ReceiveUi(
             .addAction(Notification.Action.Builder(null, "Decline",
                 Notices.serviceAction(service, IslandService.ACTION_DECLINE, id, notifId * 10 + 2)).build())
         if (thumb != null) b.setLargeIcon(thumb)
+        if (chip) LiveChip.ask(b, if (control.paused) "Paused" else "${(fraction * 100).toInt()}%")
         nm.notify(notifId, b.build())
     }
 
+    /** The last word in the notification. After a chip it waits a moment, while the chip says Done. */
+    private fun last(n: Notification) {
+        if (!chip || LiveChip.known != true) { nm.notify(notifId, n); return }
+        nm.notify(notifId, LiveChip.ask(Notification.Builder(service, Notices.CH_ACTIVITY)
+            .setSmallIcon(R.drawable.ic_stat_island)
+            .setContentTitle("$title · $name")
+            .setContentText(sizeText)
+            .setContentIntent(Notices.openApp(service))
+            .setOngoing(true)
+            .setTimeoutAfter(10_000), "Done").setColor(0xFF30D158.toInt()).build())
+        main.postDelayed({ nm.notify(notifId, n) }, 1_400)
+    }
+
     private fun finished(phase: IslandState.Phase, message: String? = null) {
+        over = true
+        service.hidden -= id
         IslandState.transfer(id) { it?.copy(phase = phase, done = if (phase == IslandState.Phase.Done) meta.size else it.done, message = message) }
         main.postDelayed({ IslandState.remove(id) }, 5_000)
+        if (phase == IslandState.Phase.Cancelled) group?.drop(id) else group?.ended(id, phase == IslandState.Phase.Done)
     }
 
     /** A saved file. Images go onto the clipboard straight away when that setting is on. */
     fun saved(entry: ReceivedHistory.Entry, where: String) {
+        saved = entry
+        if (Stores.takeBack.saved(id, this)) { takenBack(); return }
         finished(IslandState.Phase.Done)
         val uri = entry.uri ?: return
         val visual = entry.mime.startsWith("image/") || entry.mime.startsWith("video/")
@@ -982,8 +1120,9 @@ class ReceiveUi(
         val preview = if (visual) runCatching { service.contentResolver.loadThumbnail(uri, Size(720, 720), null) }.getOrNull() else null
         card?.thumbnail(preview)
         card?.offer(if (copied) "Copied · paste anywhere" else "$sizeText · saved to $where", listOf(
-            "Copy" to { Clip.copy(service, entry) },
             "Open" to { runCatching { service.startActivity(OpenActivity.intent(service, uri, entry.mime, entry.name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } },
+            "Share" to { runCatching { service.startActivity(Clip.shareIntent(service, entry).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } },
+            (if (copied) "Copied" else "Copy") to { Clip.copy(service, entry) },
         ), 7000)
         val open = PendingIntent.getActivity(service, notifId, OpenActivity.intent(service, uri, entry.mime, entry.name),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -1000,7 +1139,7 @@ class ReceiveUi(
         if (preview != null) {
             b.setLargeIcon(preview).setStyle(Notification.BigPictureStyle().bigPicture(preview).bigLargeIcon(null as android.graphics.drawable.Icon?))
         }
-        nm.notify(notifId, b.build())
+        last(b.build())
     }
 
     fun text(entry: ReceivedHistory.Entry) {
@@ -1011,7 +1150,9 @@ class ReceiveUi(
             service.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("From your PC", text))
         }.isSuccess
         val isUrl = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE).matches(text.trim())
-        if (isUrl && Prefs(service).openLinks && openLink(text.trim())) {
+        // Dropped on the PC's island to be opened here: right away or not at all, and only with the phone in use.
+        val asked = meta.mime == Clip.OPEN_LINK && abs(System.currentTimeMillis() - meta.t) < 120_000 && HomeScreen.inUse(service)
+        if (isUrl && (asked || Prefs(service).openLinks) && openLink(text.trim())) {
             card?.finish("Opened link from your PC", 3000)
             nm.cancel(notifId)
             return
@@ -1030,7 +1171,7 @@ class ReceiveUi(
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE)
             b.addAction(Notification.Action.Builder(null, "Open link", view).build())
         }
-        nm.notify(notifId, b.build())
+        last(b.build())
     }
 
     /**
@@ -1049,7 +1190,24 @@ class ReceiveUi(
         }.isSuccess
     }
 
+    private var saved: ReceivedHistory.Entry? = null
+
+    /** The PC took it back: the file, its place in the list and its notification go. */
+    fun takenBack() {
+        main.removeCallbacksAndMessages(null)                   // a "Saved" still waiting behind the chip
+        finished(IslandState.Phase.Cancelled)
+        saved?.let { e ->
+            e.uri?.let { FileSaver(service).discard(it) }
+            Stores.history(service).remove(e.id)
+        }
+        nm.cancel(notifId)
+        val said = "The PC took a file back"
+        val toast = { if (HomeScreen.inUse(service)) android.widget.Toast.makeText(service, said, android.widget.Toast.LENGTH_SHORT).show() }
+        if (card != null) card.replace(said, 2000, toast) else main.post(toast)
+    }
+
     fun declined() {
+        if (Stores.takeBack.gone(id)) return takenBack()
         finished(IslandState.Phase.Cancelled)
         card?.finish("Declined · not saved", 1500)
         nm.cancel(notifId)

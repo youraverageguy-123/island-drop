@@ -35,6 +35,7 @@ class OpenActivity : Activity() {
         super.onCreate(savedInstanceState)
         uri = intent?.data ?: return finish()
         mime = intent?.type ?: "application/octet-stream"
+        Stores.history(this).all().firstOrNull { it.uri == uri }?.let { Stores.takeBack.used(it.id) }   // opened: it stays
         if (FileSaver(this).length(uri) < 0) {
             Toast.makeText(this, "That file was moved or deleted", Toast.LENGTH_LONG).show()
             return finish()

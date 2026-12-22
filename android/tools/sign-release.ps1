@@ -18,6 +18,15 @@ foreach ($f in $unsigned, $ks, $lineage, $debug) {
     if (-not (Test-Path $f)) { throw "Missing $f (build with gradle.ps1 assembleRelease; create the key with new-release-key.ps1)." }
 }
 
+# Never an old build under a new number: its version must be the one in build.gradle.kts, and no source newer than it.
+$gradle = Get-Content (Join-Path $project "app\build.gradle.kts") -Raw
+if ($gradle -notmatch 'versionName\s*=\s*"([0-9.]+)"') { throw "no versionName in app\build.gradle.kts" }
+$version = $Matches[1]
+$built = (Get-Content (Join-Path (Split-Path $unsigned) "output-metadata.json") -Raw | ConvertFrom-Json).elements[0].versionName
+if ($built -ne $version) { throw "the release build is $built, but build.gradle.kts says $version. Run gradle.ps1 assembleRelease first." }
+$newer = Get-ChildItem (Join-Path $project "app\src\main") -Recurse -File | Where-Object { $_.LastWriteTime -gt (Get-Item $unsigned).LastWriteTime } | Select-Object -First 1
+if ($newer) { throw "$($newer.Name) changed after the release build. Run gradle.ps1 assembleRelease first." }
+
 $dist = Join-Path $project "dist"
 New-Item -ItemType Directory -Force $dist | Out-Null
 $aligned = Join-Path $project "app\build\outputs\apk\release\app-release-aligned.apk"
@@ -40,9 +49,7 @@ $sha = (Get-FileHash $out -Algorithm SHA256).Hash.ToLower()
 
 # update.json goes on the release next to the APK: the app reads it to find updates without GitHub's
 # rate-limited API (core/Updates.kt parseManifest).
-$gradle = Get-Content (Join-Path $project "app\build.gradle.kts") -Raw
-if ($gradle -notmatch 'versionName\s*=\s*"([0-9.]+)"') { throw "no versionName in app\build.gradle.kts" }
-$manifest = '{"version":"' + $Matches[1] + '","size":' + (Get-Item $out).Length + ',"sha256":"' + $sha + '"}'
+$manifest = '{"version":"' + $version + '","size":' + (Get-Item $out).Length + ',"sha256":"' + $sha + '"}'
 [IO.File]::WriteAllText((Join-Path $dist "update.json"), $manifest + "`n")
 
 Write-Host ""

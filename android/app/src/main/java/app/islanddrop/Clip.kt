@@ -20,6 +20,9 @@ import app.islanddrop.core.SafeName
 
 /** Copy anything from the history to the clipboard: text as text, files and images as a pasteable item. */
 object Clip {
+    /** The type of a text that is a link to open, not only to keep (PROTOCOL.md "Links to open"). */
+    const val OPEN_LINK = "text/uri-list"
+
     const val AUTHORITY = "app.islanddrop.clip"
 
     /**
@@ -43,6 +46,7 @@ object Clip {
             else -> return false
         }
         val ok = runCatching { cm.setPrimaryClip(clip) }.isSuccess
+        if (ok && toast) Stores.takeBack.used(e.id)              // by hand; not the automatic copy of a picture
         if (ok && toast && Build.VERSION.SDK_INT < 33) {
             Handler(Looper.getMainLooper()).post { Toast.makeText(context.applicationContext, "Copied", Toast.LENGTH_SHORT).show() }
         }
@@ -87,6 +91,14 @@ class ClipProvider : ContentProvider() {
         return if (!e.sent && e.text == null && e.uri != null) e else null
     }
 
+    /** Another app pastes or was given it. The system's own look at the clipboard (its preview) doesn't count. */
+    private fun pastedByAnApp(): Boolean {
+        val who = callingPackage ?: return false
+        if (who == context!!.packageName) return false
+        val flags = runCatching { context!!.packageManager.getApplicationInfo(who, 0).flags }.getOrDefault(0)
+        return flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM == 0
+    }
+
     override fun onCreate() = true
 
     override fun getType(uri: Uri): String? = entryFor(uri)?.mime
@@ -99,6 +111,7 @@ class ClipProvider : ContentProvider() {
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
         if (mode != "r") throw SecurityException("read-only")
         val e = entryFor(uri) ?: throw java.io.FileNotFoundException("not a received file")
+        if (pastedByAnApp()) Stores.takeBack.used(e.id)
         return context!!.contentResolver.openFileDescriptor(e.uri!!, "r")
     }
 
