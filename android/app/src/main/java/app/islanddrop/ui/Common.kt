@@ -38,6 +38,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -61,6 +63,7 @@ import app.islanddrop.ReceivedHistory
 import app.islanddrop.Stores
 import app.islanddrop.core.Pretty
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 // ── images ──────────────────────────────────────────────────────────────────
@@ -146,6 +149,7 @@ fun sentState(e: ReceivedHistory.Entry): String = when (e.status) {
     "delivered" -> "Delivered ✓"
     "expired" -> "Not picked up"
     "cancelled" -> "Cancelled"
+    "taken" -> "Taken back"
     else -> "Failed"
 }
 
@@ -155,8 +159,32 @@ fun subline(e: ReceivedHistory.Entry): String = if (e.sent) {
     listOfNotNull(if (e.isText) "Text from PC" else Pretty.bytes(e.size), ago(e.at), e.where).joinToString(" · ")
 }
 
+/** The PC would still give this back. Goes to false by itself when the time is over. */
+@Composable
+fun canTakeBack(e: ReceivedHistory.Entry): Boolean {
+    val open by Stores.sentBack.open.collectAsStateWithLifecycle()
+    val until = open[e.id] ?: return false
+    val still by produceState(until > System.currentTimeMillis(), until) {
+        value = until > System.currentTimeMillis()
+        delay((until - System.currentTimeMillis()).coerceAtLeast(0L))
+        value = false
+    }
+    return still
+}
+
+/** Beside a sent file, where a received one has "Copy". */
+@Composable
+fun TakeBackButton(e: ReceivedHistory.Entry) {
+    val context = LocalContext.current
+    Text("Take back", color = Island.Text, style = MaterialTheme.typography.labelLarge, maxLines = 1,
+        modifier = Modifier.clip(Island.Pill).background(Island.Raised2)
+            .clickable(role = Role.Button) { EntryActions.takeBack(context, e) }.padding(horizontal = 14.dp, vertical = 9.dp))
+}
+
 /** What the screens do with an entry. Blocking checks run off the main thread. */
 object EntryActions {
+    fun takeBack(context: Context, e: ReceivedHistory.Entry) = IslandService.control(context, IslandService.ACTION_TAKE_BACK, e.id)
+
     fun copy(context: Context, e: ReceivedHistory.Entry) {
         if (!Clip.copy(context, e)) Toast.makeText(context, "Sent files stay with the app you sent them from", Toast.LENGTH_SHORT).show()
     }

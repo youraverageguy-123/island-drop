@@ -14,6 +14,7 @@ import android.database.Cursor
 import android.database.MatrixCursor
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
+import android.hardware.camera2.CameraManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -48,7 +49,7 @@ import kotlinx.coroutines.flow.StateFlow
 object Scan {
     val ID = Regex("^[A-Za-z0-9_-]{8,40}$")
 
-    /** To the PC, while the service runs: which scan, what is happening ("open", "pages", "making", "cancelled"), pages, file name. */
+    /** To the PC, while the service runs: which scan, what is happening ("open", "away", "pages", "making", "cancelled"), pages, file name. */
     @Volatile var tell: ((String, String, Int, String?) -> Unit)? = null
 
     fun folder(context: Context, id: String) = File(File(context.cacheDir, "scan"), id)
@@ -106,7 +107,52 @@ object Scan {
         var unwatch: () -> Unit = {}
         var island: PhoneIsland? = null
         val look = Runnable { look(this) }
+        val away = Runnable { away(this) }
+        val giveUp = Runnable { giveUp(this) }
     }
+
+    /**
+     * No app hears when another one is closed, but every app hears (without any permission) when a camera is in use and
+     * when it no longer is. A scanner may let go of it, too, while you crop a page: so this only takes the PC's pill down,
+     * a page still brings it back, and the scan is over only after two minutes without either.
+     */
+    private fun watchCamera(l: Live): () -> Unit {
+        val cameras = l.app.getSystemService(CameraManager::class.java) ?: return {}
+        val heard = object : CameraManager.AvailabilityCallback() {
+            val busy = HashSet<String>()
+            override fun onCameraUnavailable(id: String) {
+                busy.add(id)
+                worker.removeCallbacks(l.away)
+                worker.removeCallbacks(l.giveUp)
+            }
+            override fun onCameraAvailable(id: String) {
+                if (busy.remove(id) && busy.isEmpty()) worker.postDelayed(l.away, 2_500)      // not between two lenses
+            }
+        }
+        return runCatching { cameras.registerAvailabilityCallback(heard, worker); { cameras.unregisterAvailabilityCallback(heard) } }.getOrDefault {}
+    }
+
+    private fun away(l: Live) {
+        if (live !== l || _pages.value.isNotEmpty()) return
+        tell?.invoke(l.id, "away", 0, null)
+        worker.postDelayed(l.giveUp, 2 * 60_000L)
+    }
+
+    private fun giveUp(l: Live) {
+        if (live !== l || _pages.value.isNotEmpty()) return
+        tell?.invoke(l.id, "cancelled", 0, null)
+        discard(l.app, l.id)
+    }
+
+    /** "Cancel" on the PC. */
+    fun stopFromPc(context: Context, id: String) {
+        if (making == id) return                                // its file is on the way already
+        val open = live?.id == id
+        if (live == null || open) Notices.nm(context).cancel(Notices.ID_SCAN)
+        discard(context, id)
+        if (open) Toast.makeText(context, "Your PC cancelled the scan", Toast.LENGTH_SHORT).show()
+    }
+    @Volatile private var making: String? = null
 
     /** The phone's camera app. */
     private fun camera(context: Context): String? = context.packageManager
@@ -134,9 +180,11 @@ object Scan {
         val l = Live(app, id, from, camera(app))
         live = l
         _pages.value = found(dir)
-        l.unwatch = Gallery.watch(app) { worker.removeCallbacks(l.look); worker.postDelayed(l.look, 700) }     // once it is all written
+        val gallery = Gallery.watch(app) { worker.removeCallbacks(l.look); worker.postDelayed(l.look, 700) }     // once it is all written
+        val cameras = watchCamera(l)
+        l.unwatch = { gallery(); cameras() }
         worker.post(l.look)
-        worker.postDelayed({ if (live === l && _pages.value.isEmpty()) { tell?.invoke(id, "cancelled", 0, null); stop() } }, 10 * 60_000L)
+        worker.postDelayed(l.giveUp, 10 * 60_000L)
     }
 
     private fun found(dir: File) = dir.listFiles { f -> f.extension == "jpg" }.orEmpty().sortedBy { it.nameWithoutExtension.toLongOrNull() ?: 0L }
@@ -207,7 +255,7 @@ object Scan {
 
     @Synchronized
     fun stop() {
-        live?.let { it.unwatch(); worker.removeCallbacks(it.look); it.island?.close(); Notices.nm(it.app).cancel(Notices.ID_SCAN) }
+        live?.let { it.unwatch(); listOf(it.look, it.away, it.giveUp).forEach(worker::removeCallbacks); it.island?.close(); Notices.nm(it.app).cancel(Notices.ID_SCAN) }
         live = null
         _pages.value = emptyList()
     }
@@ -225,6 +273,7 @@ object Scan {
     /** Puts the pages into one file and sends it. Answers on the main thread, with null if that failed. */
     fun send(context: Context, id: String, photos: List<File>, done: (SendActivity.Prepared?) -> Unit) {
         val name = name(photos.size)
+        making = id
         val main = Handler(Looper.getMainLooper())
         tell?.invoke(id, "making", photos.size, name)
         Thread {
@@ -236,6 +285,7 @@ object Scan {
                     AssetFileDescriptor(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY), 0, size))
             }.getOrNull()
             main.post {
+                making = null
                 if (item == null) return@post done(null)
                 val batch = UUID.randomUUID().toString()
                 val key = ShareHandoff.put(listOf(item))
@@ -266,6 +316,9 @@ class ScanActivity : ComponentActivity() {
     private var next = 0
     private var over = false
     private var left = false
+    private val main = Handler(Looper.getMainLooper())
+    /** Back from the camera without a page: that was a no. */
+    private val nothing = Runnable { if (whole.value && !over && !making.value && sending.value == null && Scan.pages.value.isEmpty()) cancel() else back.value = true }
 
     private val camera = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val file = page(next)
@@ -324,6 +377,7 @@ class ScanActivity : ComponentActivity() {
         next = 0
         over = false
         left = false
+        main.removeCallbacks(nothing)
         back.value = false
         whole.value = false
         begin()
@@ -338,9 +392,11 @@ class ScanActivity : ComponentActivity() {
         super.onStart()
         if (::id.isInitialized && Scan.over.value == id && sending.value == null && !making.value) { over = true; return finish() }    // sent from the island
         Scan.front = true
-        if (left) back.value = true
+        if (!left) return
+        if (whole.value && Scan.pages.value.isEmpty()) main.postDelayed(nothing, 1_500)       // a page may just be being saved
+        else back.value = true
     }
-    override fun onStop() { super.onStop(); Scan.front = false; left = true }
+    override fun onStop() { super.onStop(); Scan.front = false; left = true; main.removeCallbacks(nothing) }
 
     private fun begin() {
         Scan.sweep(this)

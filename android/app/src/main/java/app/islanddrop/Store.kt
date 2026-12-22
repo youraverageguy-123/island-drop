@@ -279,6 +279,9 @@ object Stores {
     /** Files from the PC that it may still take back. */
     val takeBack = app.islanddrop.core.TakeBack<ReceiveUi>()
 
+    /** Files for the PC that it would still give back. */
+    val sentBack = app.islanddrop.core.SentBack()
+
     @Volatile private var historyList: ReceivedHistory? = null
 
     fun history(context: Context): ReceivedHistory = historyList ?: synchronized(this) {

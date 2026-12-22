@@ -288,7 +288,7 @@ private fun HistoryRow(e: ReceivedHistory.Entry, selected: Boolean, onClick: () 
                     Icon(Glyphs.Copy, "Copy", tint = Island.Text, modifier = Modifier.size(18.dp))
                 }
             }
-        }
+        } else if (canTakeBack(e)) TakeBackButton(e)
     }
 }
 

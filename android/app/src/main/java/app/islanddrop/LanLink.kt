@@ -166,6 +166,7 @@ class LanLink(private val service: IslandService, val pairing: PairStore.Pairing
     }
 
     private inner class Item(val message: LanMessage, @Volatile var source: SendSource, val ui: SendUi) : LanServer.Outgoing {
+        init { Stores.sentBack.sent(message.id, ui.key) }
         @Volatile var running = false
         private val data = File(outDir, message.id)
         private val card = File(outDir, message.id + ".json")

@@ -297,7 +297,7 @@ fun RecentRow(e: ReceivedHistory.Entry, pc: String, open: () -> Unit) {
         if (!e.sent || e.isText) {
             val context = LocalContext.current
             IconAction(Glyphs.Copy, "Copy", { EntryActions.copy(context, e) }, tint = Island.Muted)
-        }
+        } else if (canTakeBack(e)) TakeBackButton(e)
     }
 }
 

@@ -68,7 +68,7 @@ class SendUi(private val service: IslandService, val key: String, private val na
     }
 
     fun delivered() { mark("delivered"); ended(IslandState.Phase.Done, null, "On your PC ✓") }
-    fun onRelay(msgId: String) { mark("sent", msgId); ended(IslandState.Phase.Done, null, "Sent to your PC ✓") }
+    fun onRelay(msgId: String) { Stores.sentBack.sent(msgId, key); mark("sent", msgId); ended(IslandState.Phase.Done, null, "Sent to your PC ✓") }
     fun cancelled() { mark("cancelled"); ended(IslandState.Phase.Cancelled, "Cancelled", "Cancelled") }
     fun failed(why: String) { mark("failed"); ended(IslandState.Phase.Failed, why, "Couldn't send: $why") }
 

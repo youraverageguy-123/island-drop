@@ -106,6 +106,10 @@ fun DetailSheet(a: MainActivity, id: String, close: () -> Unit) {
             val canCopy = !e.sent || e.isText
             val isLink = e.text?.trim()?.let { LINK.matches(it) } == true
             val canOpen = (!e.sent && e.uri != null) || isLink
+            if (e.sent && canTakeBack(e)) {
+                PillButton("Take back from your PC", { EntryActions.takeBack(context, e); dismiss() }, Modifier.fillMaxWidth())
+                Spacer(Modifier.height(8.dp))
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 if (canCopy) PillButton("Copy", { EntryActions.copy(context, e); dismiss() }, Modifier.weight(1f), icon = Glyphs.Copy)
                 if (canOpen) {

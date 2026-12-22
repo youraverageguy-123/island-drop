@@ -32,6 +32,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.OpenableColumns
 import android.util.Size
+import android.widget.Toast
 import app.islanddrop.core.InboxItem
 import app.islanddrop.core.IslandCrypto
 import app.islanddrop.core.Lan
@@ -83,6 +84,7 @@ class IslandService : Service() {
         const val ACTION_HIDE = "app.islanddrop.HIDE"
         const val ACTION_ACCEPT = "app.islanddrop.ACCEPT"
         const val ACTION_CANCEL_SEND = "app.islanddrop.CANCEL_SEND"
+        const val ACTION_TAKE_BACK = "app.islanddrop.TAKE_BACK"
         const val ACTION_COPY = "app.islanddrop.COPY"
         const val ACTION_UNPAIR = "app.islanddrop.UNPAIR"
         const val ACTION_NO_CLICKER = "app.islanddrop.NO_CLICKER"
@@ -222,6 +224,7 @@ class IslandService : Service() {
             ACTION_HIDE -> id?.let { hidden += it }
             ACTION_ACCEPT -> id?.let { accept(it) }
             ACTION_CANCEL_SEND -> id?.let { if (lan?.cancel(it) != true) sending[it]?.cancel() }
+            ACTION_TAKE_BACK -> id?.let { takeBackSent(it) }
             ACTION_NO_CLICKER -> Clicker.notNow(this)
             ACTION_STOP_RING -> stopRinging()
             ACTION_COPY -> id?.let { key ->
@@ -740,6 +743,32 @@ class IslandService : Service() {
         sendSignal("took-back", mapOf("id" to id.take(64), "how" to answer.word))
     }
 
+    /** "Take back" on something sent: the PC lets go of it, unless it was used there already. */
+    private fun takeBackSent(key: String) {
+        val say = { text: String -> main.post { Toast.makeText(this, text, Toast.LENGTH_LONG).show() } }
+        val id = Stores.sentBack.ask(key)
+        if (id == null) { say("It's too late to take this back"); return }
+        scope.launch {
+            if (!sendSignal("take-back", mapOf("id" to id))) {
+                if (Stores.sentBack.silent(id)) say("Your PC isn't here right now")
+                return@launch
+            }
+            delay(6_000L)
+            if (Stores.sentBack.silent(id)) say("Your PC didn't answer")
+        }
+    }
+
+    private fun tookBack(id: String, how: String?) {
+        val key = Stores.sentBack.answered(id) ?: return
+        if (how == "taken") Stores.history(this).update(key) { it.copy(status = "taken") }
+        val text = when (how) {
+            "taken" -> "Taken back from your PC"
+            "used" -> "It was already used on your PC, so it stays there"
+            else -> "Your PC can't take this one back any more"
+        }
+        main.post { Toast.makeText(this, text, Toast.LENGTH_LONG).show() }
+    }
+
     internal fun deviceName(): String =
         runCatching { android.provider.Settings.Global.getString(contentResolver, android.provider.Settings.Global.DEVICE_NAME) }
             .getOrNull()?.takeIf { it.isNotBlank() } ?: Build.MODEL
@@ -768,7 +797,10 @@ class IslandService : Service() {
             "received" -> (body["id"] as? String)?.let { markDelivered(setOf(it)) }
             "status-request" -> sendStatus()
             "take-back" -> (body["id"] as? String)?.let { giveBack(it) }
+            "returnable" -> (body["id"] as? String)?.takeIf { it.length <= 64 }?.let { Stores.sentBack.offered(it, body["seconds"] as? Double ?: 0.0) }
+            "took-back" -> (body["id"] as? String)?.let { tookBack(it, body["how"] as? String) }
             "scan" -> (body["id"] as? String)?.takeIf { Scan.ID.matches(it) }?.let { main.post { openCamera(it) } }
+            "scan-stop" -> (body["id"] as? String)?.takeIf { Scan.ID.matches(it) }?.let { main.post { Scan.stopFromPc(this, it) } }
             "present" -> main.post { presenting(body) }
             "watch" -> main.post { goOnWatching(body) }
             "tray", "tray-get", "tray-drop" -> if (t == null) SharedTray.onSignal(kind, body)   // on this Wi-Fi only
