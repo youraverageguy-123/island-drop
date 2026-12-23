@@ -37,6 +37,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,6 +52,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.islanddrop.IslandState
 import app.islanddrop.MainActivity
 import app.islanddrop.Stores
 import app.islanddrop.core.RemoveWords
@@ -58,6 +60,9 @@ import app.islanddrop.core.RemoveWords
 @Composable
 fun IslandApp(a: MainActivity) {
     val paired = a.paired.value
+    // Disconnected on the PC while the app is open: read again whether there still is a pairing.
+    val forgotten by IslandState.forgotten.collectAsStateWithLifecycle()
+    LaunchedEffect(forgotten) { if (forgotten > 0) a.refreshPairing() }
     var onboarded by remember { mutableStateOf(a.prefs.onboarded) }
 
     Box(Modifier.fillMaxSize().background(Island.Black)) {

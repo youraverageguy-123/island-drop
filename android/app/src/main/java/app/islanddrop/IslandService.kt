@@ -278,6 +278,7 @@ class IslandService : Service() {
         java.io.File(filesDir, "outbox").listFiles().orEmpty().forEach { it.delete() }
         prefs.pcName = null
         IslandState.pairingChanged()
+        IslandState.pairingForgotten()
     }
 
     /** A connection came or went: what the screens and the quiet notification say. pcName: what the PC just told us. */

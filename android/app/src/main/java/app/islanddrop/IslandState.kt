@@ -50,9 +50,14 @@ object IslandState {
     private val _pairing = MutableStateFlow(0L)
     val pairing: StateFlow<Long> = _pairing
 
+    /** Bumped when the service forgot the PC (it was disconnected over there): the app's screens start over. */
+    private val _forgotten = MutableStateFlow(0L)
+    val forgotten: StateFlow<Long> = _forgotten
+
     fun setStatus(s: String) { _status.value = s }
     fun historyChanged() { _history.update { it + 1 } }
     fun pairingChanged() { _pairing.update { it + 1 } }
+    fun pairingForgotten() { _forgotten.update { it + 1 } }
 
     fun transfer(key: String, change: (Transfer?) -> Transfer?) {
         _transfers.update { all ->

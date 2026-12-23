@@ -99,8 +99,18 @@ class MainActivity : ComponentActivity() {
         setContent { IslandTheme { IslandApp(this) } }
         refreshPairing()
 
-        // A pairing link handed to Island by another app (any app can start this activity with one): never
-        // paired silently, the user always confirms.
+        pairFrom(intent)
+    }
+
+    /** The app is open already, for example after it was disconnected, and the code was scanned with the camera. */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        pairFrom(intent)
+    }
+
+    /** A pairing link handed to Island by another app (any app can start this activity with one): never paired
+     *  silently, the user always confirms. */
+    private fun pairFrom(intent: Intent?) {
         intent?.data?.toString()?.let { if (IslandCrypto.parsePairLink(it) != null) pairWith(it, fromOtherApp = true) }
     }
 
