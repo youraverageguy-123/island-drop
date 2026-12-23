@@ -9,7 +9,9 @@ web app can't do:
   card; swipe an item right to copy it. Images from the PC are copied as they arrive (switch: **Copy received
   images**), ready to paste into WhatsApp, Gboard or any app that takes pasted images.
 - **History** with search, filters (sent, received, images, files, text), a photo grid, a detail view with a
-  large preview, swipe left to remove (with Undo), and long-press to select several.
+  large preview, swipe left to remove, and long-press to select several. Clearing the list has Undo too; only the
+  bin on selected items can delete the files themselves, and it asks first.
+- **Shared tray:** swipe left to take something off, or clear it with the bin, with Undo. The files stay.
 - **Share → Island sends straight away** and shows a sheet with what is going, progress, speed and time left
   (close it any time; the notification keeps the progress and Cancel).
 - **Files from the PC arrive while the app is closed.** They come out of an island around the camera, over any app;

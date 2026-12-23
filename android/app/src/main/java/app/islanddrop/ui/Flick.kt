@@ -180,8 +180,9 @@ fun NewestPhotos(a: MainActivity, photos: List<Gallery.Photo>, state: FlickState
             val w = min(maxWidth * 0.5f, 230.dp)
             val h = w * (128f / 104f)
             HorizontalPager(pager, pageSize = PageSize.Fixed(w), pageSpacing = w * (8f / 104f), beyondViewportPageCount = 1,
-                contentPadding = PaddingValues(horizontal = (maxWidth - w) / 2), key = { shown[it].id }) { i ->
-                val photo = shown[i]
+                // The pager may already count the next list while this is still the last one: a photo taken, deleted or sent.
+                contentPadding = PaddingValues(horizontal = (maxWidth - w) / 2), key = { shown.getOrNull(it)?.id ?: "none $it" }) { i ->
+                val photo = shown.getOrNull(i) ?: return@HorizontalPager
                 val picture = rememberThumb(photo.uri, h)
                 val pictureNow by rememberUpdatedState(picture)
                 var place by remember { mutableStateOf<LayoutCoordinates?>(null) }

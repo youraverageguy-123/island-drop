@@ -2,9 +2,17 @@ package app.islanddrop.ui
 
 import android.content.Intent
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,15 +23,19 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -34,7 +46,6 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -43,13 +54,10 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.rememberSwipeToDismissBoxState
@@ -65,11 +73,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.islanddrop.Clip
 import app.islanddrop.IslandState
@@ -78,12 +92,14 @@ import app.islanddrop.ReceivedHistory
 import app.islanddrop.Stores
 import app.islanddrop.core.HistoryFilter
 import app.islanddrop.core.HistorySearch
+import app.islanddrop.core.PutBack
+import app.islanddrop.core.RemoveWords
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
-fun HistoryTab(a: MainActivity, snackbar: SnackbarHostState, scope: CoroutineScope, openEntry: (String) -> Unit) {
+fun HistoryTab(a: MainActivity, snackbar: SnackbarHostState, scope: CoroutineScope, lives: RowLives, openEntry: (String) -> Unit) {
     val context = LocalContext.current
     val version by IslandState.history.collectAsStateWithLifecycle()
     val all = remember(version) { Stores.history(context).all() }
@@ -91,23 +107,30 @@ fun HistoryTab(a: MainActivity, snackbar: SnackbarHostState, scope: CoroutineSco
     var query by rememberSaveable { mutableStateOf("") }
     var grid by remember { mutableStateOf(a.prefs.historyGrid) }
     var menu by remember { mutableStateOf(false) }
-    var confirmClear by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var selectMode by rememberSaveable { mutableStateOf(false) }
     val selected = remember { mutableStateListOf<String>() }
-    val shown = remember(all, filter, query) {
-        all.filter { filter.matches(it.dir, it.mime, it.isText) && HistorySearch.matches(query, it.name, it.text) }
-    }
+    fun fits(e: ReceivedHistory.Entry) = filter.matches(e.dir, e.mime, e.isText) && HistorySearch.matches(query, e.name, e.text)
+    val shown = remember(all, filter, query) { all.filter(::fits) }
+    // Clearing takes what is shown, and never something still on its way.
+    val narrowed = filter != HistoryFilter.All || query.isNotBlank()
+    val clearable = shown.filter { !it.onItsWay }
+    val removed by Undos.history.now.collectAsStateWithLifecycle()
+    val going = removed?.items.orEmpty().filter { lives.leaving(it.id) && fits(it) }     // drawn until they are out
+    val rows = if (going.isEmpty()) shown else PutBack.into(shown, going, { it.id }, { it.at })
+    val listState = rememberLazyListState()
+    var marked by remember { mutableStateOf(emptySet<String>()) }
     val selecting = selectMode || selected.isNotEmpty()
     BackHandler(enabled = selecting) { selected.clear(); selectMode = false }
 
-    fun removeWithUndo(e: ReceivedHistory.Entry) {
-        EntryActions.remove(context, e)
-        scope.launch {
-            snackbar.currentSnackbarData?.dismiss()
-            val r = snackbar.showSnackbar("Removed from the list", actionLabel = "Undo", duration = SnackbarDuration.Short)
-            if (r == SnackbarResult.ActionPerformed) EntryActions.restore(context, e)
-        }
+    /** Off the list, with Undo. The files stay. */
+    fun remove(ids: Set<String>, move: RowMove = RowMove.Slide) {
+        val keys = shown.map { it.id }.filter { it in ids }
+        val first = shown.getOrNull(listState.firstVisibleItemIndex)?.id?.let { f -> shown.takeWhile { it.id != f }.count { it.id in ids } } ?: 0
+        val gone = Stores.history(context).take(ids)
+        if (gone.isEmpty()) return
+        lives.start(keys, move, leaving = true) { it - first }
+        Undos.history.took(gone, Undos.time(context))
     }
 
     val onClick: (ReceivedHistory.Entry) -> Unit = { e ->
@@ -120,7 +143,11 @@ fun HistoryTab(a: MainActivity, snackbar: SnackbarHostState, scope: CoroutineSco
             IconAction(Icons.Filled.Share, "Share", {
                 shareMany(context, all.filter { it.id in selected && (it.text != null || (!it.sent && it.uri != null)) })
             })
-            IconAction(Icons.Filled.Delete, "Delete", { if (selected.isNotEmpty()) confirmDelete = true }, tint = Island.Red)
+            IconAction(Icons.Filled.Delete, "Delete", {
+                // Only files saved here leave a choice to make.
+                if (all.any { it.id in selected && it.uri != null && !it.sent }) confirmDelete = true
+                else { remove(selected.toSet()); selected.clear(); selectMode = false }
+            }, tint = Island.Red)
             IconAction(Icons.Filled.Close, "Done", { selected.clear(); selectMode = false })
         } else {
             IconAction(if (grid) Icons.AutoMirrored.Filled.List else Glyphs.Grid, if (grid) "Show as a list" else "Show as a grid", {
@@ -131,8 +158,8 @@ fun HistoryTab(a: MainActivity, snackbar: SnackbarHostState, scope: CoroutineSco
                 IconAction(Icons.Filled.MoreVert, "More", { menu = true })
                 DropdownMenu(menu, { menu = false }, containerColor = Island.Raised) {
                     DropdownMenuItem(text = { Text("Select") }, onClick = { menu = false; selectMode = true }, enabled = all.isNotEmpty())
-                    DropdownMenuItem(text = { Text("Clear the list") }, onClick = { menu = false; confirmClear = true },
-                        enabled = all.isNotEmpty())
+                    DropdownMenuItem(text = { Text(if (narrowed) "Clear what's shown" else "Clear the list") },
+                        onClick = { menu = false; remove(clearable.map { it.id }.toSet()) }, enabled = clearable.isNotEmpty())
                 }
             }
         }
@@ -167,7 +194,7 @@ fun HistoryTab(a: MainActivity, snackbar: SnackbarHostState, scope: CoroutineSco
                 style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 22.dp, vertical = 6.dp))
         }
 
-        if (shown.isEmpty()) {
+        if (rows.isEmpty()) {
             Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center) {
                 Icon(Glyphs.History, null, tint = Island.Raised2, modifier = Modifier.size(56.dp))
@@ -181,7 +208,7 @@ fun HistoryTab(a: MainActivity, snackbar: SnackbarHostState, scope: CoroutineSco
                 horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(shown, key = { it.id }) { e ->
                     val on = e.id in selected
-                    Box(Modifier.aspectRatio(1f).clip(RoundedCornerShape(18.dp))
+                    Box(Modifier.animateItem().aspectRatio(1f).clip(RoundedCornerShape(18.dp))
                         .semantics(mergeDescendants = true) { contentDescription = e.title + ", " + subline(e) }
                         .combinedClickable(onClick = { onClick(e) }, onLongClick = { onLong(e) })) {
                         if (e.isVisual) {
@@ -198,26 +225,30 @@ fun HistoryTab(a: MainActivity, snackbar: SnackbarHostState, scope: CoroutineSco
                 }
             }
         } else {
-            LazyColumn(contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = bottomClearance())) {
-                items(shown, key = { it.id }) { e ->
+            LazyColumn(state = listState, contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = bottomClearance())) {
+                items(rows, key = { it.id }) { e ->
+                    val life = lives.now[e.id]
                     val current by rememberUpdatedState(e)
                     val state = rememberSwipeToDismissBoxState(confirmValueChange = { v ->
                         when (v) {
                             SwipeToDismissBoxValue.StartToEnd -> { EntryActions.copy(context, current); false }   // copy, stay
-                            SwipeToDismissBoxValue.EndToStart -> { removeWithUndo(current); true }
+                            SwipeToDismissBoxValue.EndToStart -> { remove(setOf(current.id), RowMove.Shut); true }
                             else -> false
                         }
                     }, positionalThreshold = { it * 0.35f })
                     // An entry brought back by Undo keeps its saved swipe state: put the row back in place.
-                    LaunchedEffect(e.id) { if (state.currentValue != SwipeToDismissBoxValue.Settled) state.reset() }
+                    LaunchedEffect(e.id, life == null || life.leaving) {
+                        if (life?.leaving != true && state.currentValue != SwipeToDismissBoxValue.Settled) state.snapTo(SwipeToDismissBoxValue.Settled)
+                    }
                     SwipeToDismissBox(
                         state = state,
                         enableDismissFromStartToEnd = !e.sent || e.isText,
                         enableDismissFromEndToStart = !selecting,
                         backgroundContent = { SwipeBackground(state.dismissDirection) },
-                        modifier = Modifier.animateItem(),
+                        // The rows see to it themselves while some come or go.
+                        modifier = Modifier.listMoves(this, lives).rowLife(life, Island.Tile),
                     ) {
-                        HistoryRow(e, e.id in selected, onClick = { onClick(e) }, onLong = { onLong(e) },
+                        HistoryRow(e, e.id in selected || (life?.leaving == true && e.id in marked), onClick = { onClick(e) }, onLong = { onLong(e) },
                             onCopy = { EntryActions.copy(context, e) })
                     }
                 }
@@ -225,43 +256,60 @@ fun HistoryTab(a: MainActivity, snackbar: SnackbarHostState, scope: CoroutineSco
         }
     }
 
-    if (confirmClear) AlertDialog(
-        onDismissRequest = { confirmClear = false }, containerColor = Island.Surface,
-        title = { ObscuredTouchGuard(); Text("Clear the list?") },
-        text = { Text("The files stay where they were saved.", color = Island.Muted) },
-        confirmButton = { TextButton({ Stores.history(context).clear(); confirmClear = false }) { Text("Clear", color = Island.Red) } },
-        dismissButton = { TextButton({ confirmClear = false }) { Text("Cancel", color = Island.Muted) } },
-    )
     if (confirmDelete) {
         val items = all.filter { it.id in selected }
-        val files = items.count { it.uri != null && !it.sent }
-        AlertDialog(
-            onDismissRequest = { confirmDelete = false }, containerColor = Island.Surface,
-            title = {
-                ObscuredTouchGuard()
-                Text(if (files > 0) "Delete ${items.size} item${if (items.size == 1) "" else "s"}?" else "Remove from the list?")
+        fun done() { confirmDelete = false; selected.clear(); selectMode = false }
+        RemoveChoice(items.size, items.count { it.uri != null && !it.sent }, close = { confirmDelete = false },
+            onlyList = {
+                val ids = items.map { it.id }.toSet()
+                marked = ids
+                done()
+                remove(ids)
             },
-            text = {
-                Text(if (files > 0) "$files saved file${if (files == 1) " is" else "s are"} deleted from the phone. This can't be undone."
-                     else "Only the list entries go; nothing else is touched.", color = Island.Muted)
-            },
-            confirmButton = {
-                TextButton({
-                    confirmDelete = false
-                    val chosen = items.toList()
-                    selected.clear()
-                    selectMode = false
-                    scope.launch {
-                        var kept = 0
-                        for (e in chosen.filter { it.uri != null && !it.sent }) if (!EntryActions.deleteFile(context, e)) kept++
-                        Stores.history(context).removeAll(chosen.filter { it.uri == null || it.sent }.map { it.id }.toSet())
-                        if (kept > 0) snackbar.showSnackbar("$kept file${if (kept == 1) "" else "s"} couldn't be deleted · delete in My Files")
-                    }
-                }) { Text("Delete", color = Island.Red) }
-            },
-            dismissButton = { TextButton({ confirmDelete = false }) { Text("Cancel", color = Island.Muted) } },
-        )
+            filesToo = {
+                done()
+                scope.launch {
+                    var kept = 0
+                    for (e in items.filter { it.uri != null && !it.sent }) if (!EntryActions.deleteFile(context, e)) kept++
+                    Stores.history(context).removeAll(items.filter { it.uri == null || it.sent }.map { it.id }.toSet())
+                    if (kept > 0) snackbar.showSnackbar("$kept file${if (kept == 1) "" else "s"} couldn't be deleted · delete in My Files")
+                }
+            })
     }
+}
+
+/** The bin on picked entries: only off the list (with Undo), or the saved files too (for good). */
+@Composable
+private fun RemoveChoice(count: Int, files: Int, close: () -> Unit, onlyList: () -> Unit, filesToo: () -> Unit) {
+    Dialog(close, DialogProperties(usePlatformDefaultWidth = false)) {
+        ObscuredTouchGuard()
+        val open = remember { MutableTransitionState(false).apply { targetState = true } }
+        Box(Modifier.fillMaxSize().clickable(remember { MutableInteractionSource() }, null, onClickLabel = "Cancel", onClick = close), contentAlignment = Alignment.BottomCenter) {
+            AnimatedVisibility(open, enter = fadeIn(tween(280)) + slideInVertically(tween(280)) { it / 5 }) {
+                Column(Modifier.navigationBarsPadding().padding(12.dp).widthIn(max = 480.dp).fillMaxWidth().clip(RoundedCornerShape(28.dp)).background(Island.Surface)
+                    .border(1.dp, Island.Stroke, RoundedCornerShape(28.dp)).clickable(remember { MutableInteractionSource() }, null) {}.padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("Remove $count item${if (count == 1) "" else "s"}?", style = MaterialTheme.typography.titleLarge, modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp))
+                    Text(RemoveWords.saved(count, files), color = Island.Muted, style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 16.dp))
+                    Choice(Island.Accent, onlyList) { Text("Only from the list", color = Island.OnAccent, style = MaterialTheme.typography.labelLarge) }
+                    Spacer(Modifier.height(10.dp))
+                    Choice(Island.Raised, filesToo) {
+                        Text(if (files == 1) "Delete the file too" else "Delete the files too", color = Island.Red, style = MaterialTheme.typography.labelLarge)
+                        Text("This can't be undone", color = Island.Muted, style = MaterialTheme.typography.bodySmall)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Choice(Island.Surface, close) { Text("Cancel", color = Island.Muted, style = MaterialTheme.typography.labelLarge) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Choice(color: Color, onClick: () -> Unit, content: @Composable () -> Unit) {
+    Column(Modifier.fillMaxWidth().clip(Island.Pill).background(color).clickable(role = Role.Button, onClick = onClick).heightIn(min = 52.dp).padding(vertical = 9.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) { content() }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -301,16 +349,18 @@ private fun SelectedMark(modifier: Modifier) {
 
 @Composable
 private fun SwipeBackground(direction: SwipeToDismissBoxValue) {
-    val copy = direction == SwipeToDismissBoxValue.StartToEnd
     if (direction == SwipeToDismissBoxValue.Settled) return
-    Row(
-        Modifier.fillMaxSize().clip(Island.Tile).background(if (copy) Island.Accent else Island.Red).padding(horizontal = 22.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = if (copy) Arrangement.Start else Arrangement.End,
-    ) {
-        Icon(if (copy) Glyphs.Copy else Icons.Filled.Delete, null, tint = if (copy) Island.OnAccent else Island.Text)
+    if (direction == SwipeToDismissBoxValue.StartToEnd) SwipeSays("Copy", Glyphs.Copy, Island.Accent, Island.OnAccent, Arrangement.Start, Island.Tile)
+    else SwipeSays("Remove", Icons.Filled.Delete, Island.Red, Island.Text, Arrangement.End, Island.Tile)
+}
+
+/** What a swiped row uncovers. */
+@Composable
+fun SwipeSays(text: String, icon: ImageVector, back: Color, color: Color, side: Arrangement.Horizontal, shape: Shape, modifier: Modifier = Modifier) {
+    Row(modifier.fillMaxSize().clip(shape).background(back).padding(horizontal = 22.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = side) {
+        Icon(icon, null, tint = color)
         Spacer(Modifier.width(10.dp))
-        Text(if (copy) "Copy" else "Remove", color = if (copy) Island.OnAccent else Island.Text, style = MaterialTheme.typography.labelLarge)
+        Text(text, color = color, style = MaterialTheme.typography.labelLarge)
     }
 }
 

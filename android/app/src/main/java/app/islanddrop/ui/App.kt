@@ -50,7 +50,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.islanddrop.MainActivity
+import app.islanddrop.Stores
+import app.islanddrop.core.RemoveWords
 
 @Composable
 fun IslandApp(a: MainActivity) {
@@ -109,6 +112,8 @@ fun MainTabs(a: MainActivity) {
     var typing by rememberSaveable { mutableStateOf(false) }
     val tabsState = rememberSaveableStateHolder()                       // each tab keeps its search, filter, scroll
     var tray by rememberSaveable { mutableStateOf(false) }
+    val lives = remember { RowLives(scope) }
+    val removed by Undos.history.now.collectAsStateWithLifecycle()
     BackHandler(enabled = tab != Tab.Home) { tab = Tab.Home }
 
     Box(Modifier.fillMaxSize()) {
@@ -116,13 +121,20 @@ fun MainTabs(a: MainActivity) {
             tabsState.SaveableStateProvider(t.name) {
                 when (t) {
                     Tab.Home -> HomeTab(a, openEntry = { detail = it }, typeText = { typing = true }, showAll = { tab = Tab.History }, openTray = { tray = true })
-                    Tab.History -> HistoryTab(a, snackbar, scope, openEntry = { detail = it })
+                    Tab.History -> HistoryTab(a, snackbar, scope, lives, openEntry = { detail = it })
                     Tab.Settings -> SettingsTab(a)
                 }
             }
         }
         NavPill(tab, { tab = it }, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 12.dp))
-        SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 84.dp))
+        Column(Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 84.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            SnackbarHost(snackbar)
+            UndoPill(removed, { items -> RemoveWords.removed(items.size, items.count { !it.isText }) }, undo = {
+                val items = Undos.history.back()
+                lives.start(items.sortedByDescending { it.at }.map { it.id }, RowMove.Slide, leaving = false)
+                Stores.history(a).restore(items)
+            })
+        }
     }
     if (tray) {
         BackHandler { tray = false }

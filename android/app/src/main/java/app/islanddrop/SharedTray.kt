@@ -5,10 +5,13 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import app.islanddrop.core.Lan
 import app.islanddrop.core.LanMessage
 import app.islanddrop.core.TrayItem
 import app.islanddrop.core.TrayList
+import app.islanddrop.core.TrayRow
+import app.islanddrop.core.UndoOffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,9 +23,14 @@ import kotlinx.coroutines.flow.update
  * a file moves only when someone asks for it, and then like any other file. On this Wi-Fi only.
  */
 object SharedTray {
-    /** pc: null while the PC doesn't share its tray. asked: on its way here. got: PC id -> the history entry of its copy here. */
+    /**
+     * pc: null while the PC doesn't share its tray. asked: on its way here. got: PC id -> the history entry of its copy
+     * here. away: taken off, but Undo can still bring it back.
+     */
     data class Now(val pc: List<TrayItem>? = null, val mine: List<TrayItem> = emptyList(), val asked: Set<String> = emptySet(),
-                   val got: Map<String, String> = emptyMap())
+                   val got: Map<String, String> = emptyMap(), val away: Set<String> = emptySet()) {
+        fun isAway(row: TrayRow) = row.ids.any { it in away }
+    }
 
     private val _now = MutableStateFlow(Now())
     val now: StateFlow<Now> = _now
@@ -71,10 +79,24 @@ object SharedTray {
         return bad
     }
 
-    /** Off the tray, here and there. The files themselves stay. */
-    fun remove(context: Context, row: app.islanddrop.core.TrayRow) {
-        row.pc?.let { p -> tell("tray-drop", p.id); _now.update { it.copy(pc = it.pc?.filter { q -> q.id != p.id }) } }
-        row.mine?.let { m -> keep(context) { was -> was.filter { it.id != m.id } } }
+    /** What was just taken off. The PC is told only once the time is up, so Undo has nothing to fetch back. */
+    val undo = UndoOffer<TrayRow>(SystemClock::uptimeMillis, { ms, then -> main.postDelayed(then, ms) }, ::off)
+    @Volatile private var home: Context? = null
+
+    /** Off the tray, here and there, unless undone in time. The files themselves stay. */
+    fun takeOff(context: Context, rows: List<TrayRow>, lasts: Long) {
+        home = context.applicationContext
+        val new = rows.filter { !_now.value.isAway(it) }
+        _now.update { it.copy(away = it.away + new.flatMap { r -> r.ids }) }
+        undo.took(new, lasts)
+    }
+    fun putBack(): List<TrayRow> = undo.back().also { rows -> _now.update { it.copy(away = it.away - rows.flatMap { r -> r.ids }.toSet()) } }
+
+    private fun off(rows: List<TrayRow>) {
+        val ids = rows.flatMap { it.ids }.toSet()
+        for (r in rows) r.pc?.let { tell("tray-drop", it.id) }
+        if (rows.any { it.mine != null }) home?.let { c -> keep(c) { was -> was.filter { it.id !in ids } } }
+        _now.update { it.copy(pc = it.pc?.filter { p -> p.id !in ids }, away = it.away - ids) }
     }
 
     /** "Tap what you want here." */
@@ -118,7 +140,7 @@ object SharedTray {
     fun disconnected() { thumbs.clear(); _now.update { it.copy(pc = null, asked = emptySet(), got = emptyMap()) } }
 
     /** Another PC, or none: what was meant for this one isn't shown to the next. */
-    fun forget(context: Context) { disconnected(); keep(context) { emptyList() } }
+    fun forget(context: Context) { undo.forget(); disconnected(); keep(context) { emptyList() }; _now.update { it.copy(away = emptySet()) } }
 
     private fun push() {
         worker.execute {

@@ -171,6 +171,8 @@ class ReceivedHistory(private val file: File) {
     ) {
         val isText get() = text != null
         val sent get() = dir == "out"
+        /** Not at the PC or the relay yet. */
+        val onItsWay get() = sent && (status == "sending" || status == "waiting")
     }
 
     @Synchronized
@@ -200,19 +202,13 @@ class ReceivedHistory(private val file: File) {
     @Synchronized
     fun removeAll(ids: Set<String>) { val list = load(); if (list.removeAll { it.id in ids }) save(list) }
 
-    /** Puts a removed entry back where it was (newest first, by time), for Undo. */
+    /** Takes these off the list and says which ones were on it, for Undo. */
     @Synchronized
-    fun restore(e: Entry) {
-        val list = load()
-        list.removeAll { it.id == e.id }
-        val at = list.indexOfFirst { it.at < e.at }.let { if (it < 0) list.size else it }
-        list.add(at, e)
-        while (list.size > MAX) list.removeAt(list.size - 1)
-        save(list)
-    }
+    fun take(ids: Set<String>): List<Entry> { val gone = load().filter { it.id in ids }; removeAll(ids); return gone }
 
+    /** Puts removed entries back where they were (newest first, by time), for Undo. */
     @Synchronized
-    fun clear() = save(mutableListOf())
+    fun restore(items: List<Entry>) = save(app.islanddrop.core.PutBack.into(load(), items, { it.id }, { it.at }).take(MAX).toMutableList())
 
     private fun load(): MutableList<Entry> {
         cache?.let { return it }

@@ -28,7 +28,9 @@ class LanTest {
     private val pairId = IslandCrypto.b64u(IslandCrypto.randomBytes(16))
     private val secret = IslandCrypto.b64u(IslandCrypto.randomBytes(32))
     private val key = IslandCrypto.derive(secret).lanKey
-    private val port = DatagramSocket(0, loopback).use { it.localPort }
+    /** Free for both: where only UDP is, the phone would listen for TCP on another port than the one the test calls. */
+    private val port = generateSequence { DatagramSocket(0, loopback).use { it.localPort } }
+        .first { p -> runCatching { java.net.ServerSocket(p, 1, loopback).close() }.isSuccess }
     private val events = CopyOnWriteArrayList<String>()
     private lateinit var server: LanServer
     private var onPut: (LanMessage, LanServer.Put) -> Unit = { _, p -> p.refuse("declined") }

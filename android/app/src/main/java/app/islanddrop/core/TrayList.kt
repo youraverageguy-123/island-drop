@@ -13,6 +13,7 @@ data class TrayRow(val pc: TrayItem?, val mine: TrayItem?, val got: String?) {
     val item: TrayItem get() = pc ?: mine!!
     val here: Boolean get() = mine != null || got != null
     val both: Boolean get() = pc != null && here
+    val ids: List<String> get() = listOfNotNull(pc?.id, mine?.id)
 }
 
 object TrayList {

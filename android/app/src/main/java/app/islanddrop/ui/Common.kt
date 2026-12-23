@@ -225,8 +225,6 @@ object EntryActions {
     }
 
     fun remove(context: Context, e: ReceivedHistory.Entry) = Stores.history(context).remove(e.id)
-
-    fun restore(context: Context, e: ReceivedHistory.Entry) = Stores.history(context).restore(e)
 }
 
 // ── building blocks ─────────────────────────────────────────────────────────
