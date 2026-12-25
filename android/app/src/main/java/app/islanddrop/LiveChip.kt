@@ -23,11 +23,11 @@ object LiveChip {
         }.getOrDefault(false)
     }
 
-    /** `text`: under 7 letters, or the chip may show its icon only. */
-    fun ask(b: Notification.Builder, text: String): Notification.Builder {
+    /** `text`: under 7 letters, or the chip may show its icon only. None: the notification's own countdown. */
+    fun ask(b: Notification.Builder, text: String?): Notification.Builder {
         if (Build.VERSION.SDK_INT < 36) return b
         b.addExtras(Bundle().apply { putBoolean("android.requestPromotedOngoing", true) })
-        runCatching { Notification.Builder::class.java.getMethod("setShortCriticalText", String::class.java).invoke(b, text) }
+        if (text != null) runCatching { Notification.Builder::class.java.getMethod("setShortCriticalText", String::class.java).invoke(b, text) }
         return b.setColor(0xFF4CC9F0.toInt())
     }
 

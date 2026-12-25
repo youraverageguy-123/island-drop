@@ -18,6 +18,8 @@ object Notices {
     const val ID_RING = 2
     const val ID_UPDATE = 3
     const val ID_CLIPBOARD = 4
+    const val ID_SIGN = 9                    // "Your PC wants a signature"
+    const val ID_ALONG = 10                  // to 12: what the PC watches while nobody is there
     const val ID_WATCH = 8                   // "Go on with your video"
     const val ID_CLICKER = 7                 // "You're presenting on your PC"
     const val ID_SCAN = 6                    // "Your PC wants a scan"

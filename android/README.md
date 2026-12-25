@@ -26,6 +26,10 @@ web app can't do:
 - **Clipboard from the PC:** with automatic sync on in the PC mod, text you copy on the PC is on the phone's
   clipboard a moment later (switch: **Copy from my PC automatically**). The other way round stays one tap
   (Android doesn't let apps read the clipboard in the background).
+- **Sign with your finger:** the PC asks for a signature, the phone becomes a pad, and the ink appears on the PC while you write.
+  The phone doesn't keep it.
+- **What the PC is doing comes along:** lock the PC, and its focus timer, downloads and exports show here with their progress,
+  tell you when they are ready, and leave again when you are back. The timer rings even if the PC is out of reach.
 - **Links from the PC can open straight away** (switch: **Open links from my PC**; needs "Display over other apps").
 - **Updates itself:** About › **Check for updates** (and once a day by itself) looks at this project's GitHub
   releases. A new APK is only installed if its size and SHA-256 match the release, and Android still asks you to

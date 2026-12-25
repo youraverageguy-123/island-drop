@@ -89,6 +89,8 @@ class IslandService : Service() {
         const val ACTION_UNPAIR = "app.islanddrop.UNPAIR"
         const val ACTION_NO_CLICKER = "app.islanddrop.NO_CLICKER"
         const val ACTION_STOP_RING = "app.islanddrop.STOP_RING"
+        const val ACTION_ALONG_HIDE = "app.islanddrop.ALONG_HIDE"
+        const val ACTION_TIME_UP = "app.islanddrop.TIME_UP"
         private const val SPOTIFY = "com.spotify.music"
         const val EXTRA_ID = "id"
         const val EXTRA_TEXT = "text"
@@ -151,6 +153,8 @@ class IslandService : Service() {
         SharedTray.attach(this)
         shelf = PcShelf(this, prefs) { kind, fields -> lan?.tell(kind, fields) == true }
         Clicker.tell = { kind, fields -> if (kind == "laser") lan?.tell(kind, fields) == true else sendSignal(kind, fields) }
+        Sign.near = { kind, fields -> lan?.tell(kind, fields) == true }
+        Sign.far = { kind, fields -> sendSignal(kind, fields) }
         Scan.tell = { id, state, pages, name ->
             scope.launch { sendSignal("scan-state", buildMap { put("id", id); put("state", state); put("pages", pages); name?.let { put("name", it) } }) }
         }
@@ -198,6 +202,9 @@ class IslandService : Service() {
 
     override fun onDestroy() {
         Scan.tell = null
+        Along.clear(this)
+        Sign.near = null
+        Sign.far = null
         shelf.stop()
         SharedTray.detach()
         Clicker.tell = null
@@ -227,6 +234,8 @@ class IslandService : Service() {
             ACTION_TAKE_BACK -> id?.let { takeBackSent(it) }
             ACTION_NO_CLICKER -> Clicker.notNow(this)
             ACTION_STOP_RING -> stopRinging()
+            ACTION_ALONG_HIDE -> id?.let { Along.hide(it) }
+            ACTION_TIME_UP -> Along.check()
             ACTION_COPY -> id?.let { key ->
                 Stores.history(this).all().firstOrNull { it.id == key }?.let { Clip.copy(this, it) }
             }
@@ -270,6 +279,7 @@ class IslandService : Service() {
         pairs.clear()
         lan?.discard()
         SharedTray.forget(this)
+        main.post { Along.clear(this) }
         // Kept for that PC by an earlier run of the app.
         for (card in java.io.File(filesDir, "outbox").listFiles { f -> f.name.endsWith(".json") }.orEmpty()) {
             val key = runCatching { MiniJson.parse(card.readText()).asMap()["key"] as? String }.getOrNull() ?: continue
@@ -679,7 +689,7 @@ class IslandService : Service() {
     internal fun sendStatus() {
         if (batteryLevel < 0) return
         if (sendSignal("status", mapOf("battery" to batteryLevel, "charging" to batteryCharging, "name" to deviceName(),
-                "can" to "take-back scan click watch tray"))) {
+                "can" to "take-back scan click watch tray sign along"))) {
             sentLevel = batteryLevel
             sentCharging = batteryCharging
             sentAt = System.currentTimeMillis()
@@ -802,6 +812,10 @@ class IslandService : Service() {
             "took-back" -> (body["id"] as? String)?.let { tookBack(it, body["how"] as? String) }
             "scan" -> (body["id"] as? String)?.takeIf { Scan.ID.matches(it) }?.let { main.post { openCamera(it) } }
             "scan-stop" -> (body["id"] as? String)?.takeIf { Scan.ID.matches(it) }?.let { main.post { Scan.stopFromPc(this, it) } }
+            "sign" -> (body["id"] as? String)?.takeIf { Scan.ID.matches(it) }?.let { main.post { Sign.ask(this, it) } }
+            "sign-stop" -> (body["id"] as? String)?.let { main.post { Sign.stopFromPc(this, it) } }
+            "sign-again" -> (body["id"] as? String)?.let { Sign.again(it) }
+            "along" -> Along.heard(this, body)
             "present" -> main.post { presenting(body) }
             "watch" -> main.post { goOnWatching(body) }
             "tray", "tray-get", "tray-drop" -> if (t == null) SharedTray.onSignal(kind, body)   // on this Wi-Fi only

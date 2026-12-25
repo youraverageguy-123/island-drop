@@ -123,6 +123,16 @@
             android:taskAffinity=""
             android:theme="@style/Sheet" />
 
+        <!-- "Sign with your finger" on the PC. -->
+        <activity
+            android:name=".SignActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity=""
+            android:theme="@style/Sheet" />
+
         <service
             android:name=".ClipTileService"
             android:exported="true"
