@@ -25,7 +25,13 @@
     <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
 
+    <!-- Phone face down: this phone may go quiet, too. Only if it is allowed in the system settings. -->
+    <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
+
     <queries>
+        <!-- A number from the PC: a chat with it, where one of these is installed. -->
+        <package android:name="com.whatsapp" />
+        <package android:name="com.whatsapp.w4b" />
         <!-- Scan: which app is the phone's camera, to open it like its own icon does. -->
         <intent>
             <action android:name="android.media.action.STILL_IMAGE_CAMERA" />
@@ -132,6 +138,25 @@
             android:launchMode="singleTask"
             android:taskAffinity=""
             android:theme="@style/Sheet" />
+
+        <!-- A ticket from the PC, shown at the entrance. -->
+        <activity
+            android:name=".TicketActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity=""
+            android:theme="@style/Sheet" />
+
+        <!-- The note on the locked PC. -->
+        <activity
+            android:name=".NoteActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity=""
+            android:theme="@style/Sheet"
+            android:windowSoftInputMode="adjustResize" />
 
         <service
             android:name=".ClipTileService"

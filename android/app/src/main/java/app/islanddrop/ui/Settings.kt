@@ -59,10 +59,11 @@ fun SettingsTab(a: MainActivity) {
     var copyImages by remember { mutableStateOf(prefs.autoCopyImages) }
     var openLinks by remember { mutableStateOf(prefs.openLinks) }
     var shelf by remember { mutableStateOf(prefs.shelf) }
+    var faceQuiet by remember { mutableStateOf(prefs.faceQuiet) }
     var autoUpdate by remember { mutableStateOf(prefs.autoUpdate) }
     var confirmUnpair by remember { mutableStateOf(false) }
     // Updates live in the activity, so switching tabs never stops a download.
-    val available = a.updateAvailable.value
+    val available by app.islanddrop.IslandState.update.collectAsStateWithLifecycle()
     val updateState = a.updateStatus.value
     val downloading = a.updateDownloading.value
     val progress = a.updateProgress.floatValue
@@ -113,6 +114,14 @@ fun SettingsTab(a: MainActivity) {
                 }
             }
             item {
+                SectionLabel("Together with your PC")
+                IslandCard {
+                    val may = perms.lastOrNull()?.ok == true
+                    SwitchRow("Quiet on its face", if (faceQuiet && !may) "Needs \u201CDo not disturb\u201D below"
+                        else "Lay the phone down and it goes quiet with your PC. Alarms still ring", faceQuiet) { faceQuiet = it; prefs.faceQuiet = it }
+                }
+            }
+            item {
                 SectionLabel("Permissions")
                 IslandCard {
                     perms.forEachIndexed { i, p ->
@@ -157,10 +166,11 @@ fun SettingsTab(a: MainActivity) {
                             modifier = Modifier.fillMaxWidth().clip(Island.Pill), drawStopIndicator = {}, gapSize = 0.dp)
                     }
                     Spacer(Modifier.height(12.dp))
-                    if (available != null) PillButton("Update to ${available.version}", { a.installUpdate(available) }, enabled = !downloading)
+                    val newer = available
+                    if (newer != null) PillButton("Update to ${newer.version}", { a.installUpdate(newer) }, enabled = !downloading)
                     else PillButton("Check for updates", { a.checkForUpdate() }, primary = false)
                     Spacer(Modifier.height(4.dp))
-                    SwitchRow("Check once a day", "Asks github.com for a newer release", autoUpdate) { autoUpdate = it; prefs.autoUpdate = it }
+                    SwitchRow("Tell me about new versions", "Looks on github.com a few times a day. Nothing is downloaded until you tap Update.", autoUpdate) { autoUpdate = it; prefs.autoUpdate = it }
                 }
                 Spacer(Modifier.height(10.dp))
                 Text("End-to-end encrypted. Only this phone and your PC can read what you send.", color = Island.Faint,

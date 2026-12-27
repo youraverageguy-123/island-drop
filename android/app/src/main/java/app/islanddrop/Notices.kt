@@ -1,5 +1,6 @@
 package app.islanddrop
 
+import app.islanddrop.core.Updates
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -13,12 +14,18 @@ object Notices {
     const val CH_CONNECTION = "connection"   // the quiet "connected" notice the always-on service needs
     const val CH_INCOMING = "incoming"       // heads-up pop-up for files from the PC
     const val CH_ACTIVITY = "activity"       // sending progress, "saved", "sent"
+    const val CH_UPDATES = "updates"         // "Island 1.6.1 is here"
     const val CH_RING = "ring"               // "Your PC is ringing this phone" (the sound is played separately)
     const val ID_CONNECTION = 1
     const val ID_RING = 2
     const val ID_UPDATE = 3
     const val ID_CLIPBOARD = 4
     const val ID_SIGN = 9                    // "Your PC wants a signature"
+    const val ID_NUMBER = 13                 // "Call 020…", from the PC
+    const val ID_TICKET = 14                 // "Your ticket is on this phone"
+    const val ID_TICKET_DUE = 15             // the ticket, around the time it is for
+    const val ID_NOTE = 16                   // the note on the locked PC
+    const val ID_BUDS = 17                   // "Let your earbuds go"
     const val ID_ALONG = 10                  // to 12: what the PC watches while nobody is there
     const val ID_WATCH = 8                   // "Go on with your video"
     const val ID_CLICKER = 7                 // "You're presenting on your PC"
@@ -40,6 +47,12 @@ object Notices {
             description = "Sending progress and saved files."
             setShowBadge(false)
         })
+        nm.createNotificationChannel(NotificationChannel(CH_UPDATES, "Updates", NotificationManager.IMPORTANCE_HIGH).apply {
+            description = "Pops up once, without a sound, when there is a new version of Island."
+            setSound(null, null)
+            enableVibration(false)
+            setShowBadge(false)
+        })
         nm.createNotificationChannel(NotificationChannel(CH_RING, "Ring my phone", NotificationManager.IMPORTANCE_HIGH).apply {
             description = "Shown while your PC makes this phone ring, with Stop. The alarm sound plays on its own, even on silent."
             setSound(null, null)
@@ -47,14 +60,28 @@ object Notices {
         })
     }
 
-    fun update(context: Context, version: String): Notification =
-        Notification.Builder(context, CH_ACTIVITY)
+    /** Once per version. "Update" opens the app and starts, a tap opens it and asks, "Not now" leaves only Home's line. */
+    fun update(context: Context, r: Updates.Release): Notification {
+        val prefs = Prefs(context)
+        val key = java.util.UUID.randomUUID().toString()
+        prefs.updateKey = key
+        val go = PendingIntent.getActivity(context, 41,
+            Intent(context, MainActivity::class.java).putExtra(MainActivity.EXTRA_UPDATE, key)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val what = r.news.firstOrNull() ?: "Tap to see it. Nothing is downloaded before you say so."
+        return Notification.Builder(context, CH_UPDATES)
             .setSmallIcon(R.drawable.ic_stat_island)
-            .setContentTitle("Island $version is available")
-            .setContentText("Tap to update (About › Update)")
+            .setContentTitle("Island ${r.version} is here")
+            .setContentText(what)
+            .setStyle(Notification.BigTextStyle().bigText(if (r.news.size < 2) what else r.news.joinToString("\n")))
             .setContentIntent(openApp(context))
             .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .addAction(Notification.Action.Builder(null, "Update", go).build())
+            .addAction(Notification.Action.Builder(null, "Not now", serviceAction(context, IslandService.ACTION_UPDATE_LATER, r.version, 42)).build())
             .build()
+    }
 
     /** Share a received item with another app (Island itself left out: it would send it straight back). */
     fun share(context: Context, e: ReceivedHistory.Entry, request: Int): PendingIntent =

@@ -118,4 +118,25 @@ class UpdatesTest {
         val otherHex = Updates.copyAndHash(ByteArrayInputStream(other), other.size.toLong(), { _, _ -> })!!
         assertFalse(Updates.sameDigest(otherHex, hex))
     }
+
+    @Test fun whatIsNewIsPlainShortText() {
+        val long = "x".repeat(300)
+        val r = Updates.parseManifest("""{"version":"1.6.1","size":5,"sha256":"$goodDigest","news":["One","","  **Two** `b`  ","[a](https://evil.example)\nb",7,"$long","six","seven","eight"]}""")!!
+        assertEquals(listOf("One", "Two b", "ab", "x".repeat(109) + "\u2026", "six"), r.news)
+        assertEquals("no direction tricks", listOf("abc"), Updates.parseManifest("""{"version":"1.6.1","size":5,"sha256":"$goodDigest","news":["a\u202Eb\u0007c"]}""")!!.news)
+        assertEquals("not a list", emptyList<String>(), Updates.parseManifest("""{"version":"1.6.1","size":5,"sha256":"$goodDigest","news":"x"}""")!!.news)
+        assertEquals("kept and read again", r, Updates.parseManifest(Updates.writeManifest(r)))
+        val old = Updates.parseManifest("""{"version":"1.6.1","size":5,"sha256":"$goodDigest"}""")!!
+        assertEquals("a release without the list", old, Updates.parseManifest(Updates.writeManifest(old)))
+    }
+
+    @Test fun theSheetComesOnceTheLineUntilClosed() {
+        val r = Updates.parseManifest("""{"version":"1.6.1","size":5,"sha256":"$goodDigest"}""")!!
+        assertEquals(Updates.Tell.Sheet, Updates.tell(r, "1.6.0", null, null))
+        assertEquals(Updates.Tell.Sheet, Updates.tell(r, "1.6.0", "1.6.0", "1.6.0"))
+        assertEquals(Updates.Tell.Line, Updates.tell(r, "1.6.0", "1.6.1", null))
+        assertEquals(Updates.Tell.Nothing, Updates.tell(r, "1.6.0", "1.6.1", "1.6.1"))
+        assertEquals("installed meanwhile", Updates.Tell.Nothing, Updates.tell(r, "1.6.1", null, null))
+        assertEquals(Updates.Tell.Nothing, Updates.tell(null, "1.6.0", null, null))
+    }
 }

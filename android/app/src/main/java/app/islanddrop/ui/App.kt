@@ -74,7 +74,7 @@ fun IslandApp(a: MainActivity) {
                 onboarded = true
                 a.justPaired.value = false
             }
-            else -> MainTabs(a)
+            else -> { MainTabs(a); UpdateSheet(a) }
         }
         PairPromptDialog(a)
         PasteLinkDialog(a)

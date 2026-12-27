@@ -33,6 +33,8 @@ import java.util.concurrent.Executors
 
 /** The app: pairing, Home / History / Settings (ui/), and the pickers and system screens they open. */
 class MainActivity : ComponentActivity() {
+    companion object { const val EXTRA_UPDATE = "update" }
+
     private val io = Executors.newSingleThreadExecutor()
     lateinit var pairs: PairStore
         private set
@@ -51,7 +53,11 @@ class MainActivity : ComponentActivity() {
     /** The scanner isn't there: offer to paste the code's link instead. */
     val pasteLink = mutableStateOf(false)
     // Updates live here, not in the Settings tab, so switching tabs never stops a download.
-    val updateAvailable = mutableStateOf<Updates.Release?>(null)
+    /** The sheet about a new version is open (by itself once per version, or from Home's line). */
+    val updateSheet = mutableStateOf(false)
+    /** What Home still says about it. */
+    val updateLine = mutableStateOf(false)
+    val updateFailed = mutableStateOf(false)
     val updateStatus = mutableStateOf("")
     val updateDownloading = mutableStateOf(false)
     val updateProgress = mutableFloatStateOf(0f)
@@ -98,6 +104,10 @@ class MainActivity : ComponentActivity() {
         window.decorView.filterTouchesWhenObscured = true
         setContent { IslandTheme { IslandApp(this) } }
         refreshPairing()
+        if (IslandState.update.value == null) IslandState.update.value = prefs.foundUpdate?.takeIf { Updates.isNewer(it.version, Updater.installedVersion(this)) }
+        lifecycleScope.launch { IslandState.update.collect { tellUpdate(it) } }
+        // Not again when the phone is turned: then the screen is only rebuilt.
+        if (savedInstanceState == null) updateFrom(intent)
 
         pairFrom(intent)
     }
@@ -105,6 +115,7 @@ class MainActivity : ComponentActivity() {
     /** The app is open already, for example after it was disconnected, and the code was scanned with the camera. */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        updateFrom(intent)
         pairFrom(intent)
     }
 
@@ -117,7 +128,14 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         IslandState.pairingChanged()   // permissions may have changed in Settings
+        if (prefs.autoUpdate && prefs.updateCheckDue(hours = 1)) lifecycleScope.launch(Dispatchers.IO) {
+            prefs.lastUpdateCheck = System.currentTimeMillis()
+            runCatching { Updater(applicationContext).check() }        // nobody asked: no message when there is no connection
+        }
     }
+
+    override fun onStart() { super.onStart(); IslandState.onScreen = true }
+    override fun onStop() { IslandState.onScreen = false; super.onStop() }
 
     override fun onDestroy() {
         io.shutdown()
@@ -143,15 +161,46 @@ class MainActivity : ComponentActivity() {
         updateStatus.value = "Checking…"
         lifecycleScope.launch {
             val r = withContext(Dispatchers.IO) { runCatching { Updater(this@MainActivity).check() } }
-            prefs.lastUpdateCheck = System.currentTimeMillis()
-            r.onSuccess { updateAvailable.value = it; updateStatus.value = if (it == null) "You have the latest version." else "Version ${it.version} is available." }
+            r.onSuccess { updateStatus.value = if (it == null) "You have the latest version." else "" }
                 .onFailure { updateStatus.value = "Couldn't check: ${it.message ?: "no connection"}" }
         }
     }
 
+    private fun tellUpdate(found: Updates.Release?) {
+        val say = Updates.tell(found, Updater.installedVersion(this), prefs.askedVersion, prefs.closedVersion)
+        updateLine.value = say != Updates.Tell.Nothing
+        if (say == Updates.Tell.Sheet) updateSheet.value = true
+        if (found == null) updateSheet.value = false
+    }
+
+    /** The sheet has been seen: from now on only a line on Home, and none after `forGood`. */
+    fun updateLater(forGood: Boolean = false) {
+        updateSheet.value = false
+        val v = IslandState.update.value?.version ?: return
+        prefs.askedVersion = v
+        if (forGood) prefs.closedVersion = v
+        updateLine.value = !forGood && prefs.closedVersion != v
+        Notices.nm(this).cancel(Notices.ID_UPDATE)
+    }
+
+    /** "Update" on the notification: the sheet, with the download running in it. */
+    private fun updateFrom(intent: Intent?) {
+        val key = intent?.getStringExtra(EXTRA_UPDATE) ?: return
+        intent.removeExtra(EXTRA_UPDATE)
+        val release = IslandState.update.value ?: return
+        if (key != prefs.updateKey) return
+        prefs.updateKey = null
+        Notices.nm(this).cancel(Notices.ID_UPDATE)
+        updateSheet.value = true
+        installUpdate(release)
+    }
+
     fun installUpdate(release: Updates.Release) {
         if (updateDownloading.value) return
+        prefs.askedVersion = release.version
         updateDownloading.value = true
+        updateFailed.value = false
+        updateProgress.floatValue = 0f
         updateStatus.value = "Downloading ${release.version}…"
         lifecycleScope.launch {
             val r = withContext(Dispatchers.IO) {
@@ -159,9 +208,10 @@ class MainActivity : ComponentActivity() {
             }
             updateDownloading.value = false
             r.onSuccess { file ->
-                updateStatus.value = "Checked. Android will ask you to confirm the update."
+                updateStatus.value = "Checked. Android asks you to confirm it."
+                updateSheet.value = false
                 runCatching { startActivity(Updater(this@MainActivity).installIntent(file)) }
-            }.onFailure { updateStatus.value = "Update failed: ${it.message ?: "no connection"}" }
+            }.onFailure { updateFailed.value = true; updateStatus.value = "That didn't work: ${it.message ?: "no connection"}" }
         }
     }
 
@@ -264,6 +314,9 @@ class MainActivity : ComponentActivity() {
         },
         Perm("Photos", if (Gallery.access(this) == Gallery.Access.Some) "Only the photos you picked. Allow all for new ones to show up"
             else "Your newest photos on Home, to flick to your PC", Gallery.access(this) == Gallery.Access.All) { askForPhotos() },
+        Perm("Do not disturb", "So this phone goes quiet while it lies on its face, and comes back as it was", Notices.nm(this).isNotificationPolicyAccessGranted) {
+            runCatching { startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) }
+        },
     )
 
     /** Before Android 13 there is nothing to ask for, only the switch in the system settings. */

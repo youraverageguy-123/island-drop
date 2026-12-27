@@ -7,6 +7,7 @@ import android.security.keystore.KeyProperties
 import app.islanddrop.core.IslandCrypto
 import app.islanddrop.core.Relay
 import app.islanddrop.core.SeenList
+import app.islanddrop.core.Updates
 import java.io.File
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -72,6 +73,11 @@ class Prefs(context: Context) {
         get() = p.getString("pcName", null)
         set(v) = p.edit().putString("pcName", v).apply()
 
+    /** Quiet while it lies on its face (needs "Do not disturb" access). */
+    var faceQuiet: Boolean
+        get() = p.getBoolean("faceQuiet", false)
+        set(v) = p.edit().putBoolean("faceQuiet", v).apply()
+
     /** Show the island around the camera (needs "Display over other apps"). */
     var popupOnHome: Boolean
         get() = p.getBoolean("popupOnHome", true)
@@ -120,7 +126,7 @@ class Prefs(context: Context) {
         get() = p.getBoolean("historyGrid", false)
         set(v) = p.edit().putBoolean("historyGrid", v).apply()
 
-    /** Look for a newer Island on GitHub once a day. */
+    /** Look for a newer Island on GitHub a few times a day, and say so. */
     var autoUpdate: Boolean
         get() = p.getBoolean("autoUpdate", true)
         set(v) = p.edit().putBoolean("autoUpdate", v).apply()
@@ -129,8 +135,26 @@ class Prefs(context: Context) {
         get() = p.getLong("lastUpdateCheck", 0L)
         set(v) = p.edit().putLong("lastUpdateCheck", v).apply()
 
-    /** At most one automatic look at GitHub a day (a clock set back counts as due). */
-    fun updateCheckDue(): Boolean = System.currentTimeMillis() - lastUpdateCheck !in 0 until 24 * 3600_000L
+    /** The last automatic look at GitHub is longer ago than this (a clock set back counts as due). */
+    fun updateCheckDue(hours: Int = 6): Boolean = System.currentTimeMillis() - lastUpdateCheck !in 0 until hours * 3600_000L
+
+    /** The newer Island that was found last: known again at once when the app opens, without asking GitHub. */
+    var foundUpdate: Updates.Release?
+        get() = p.getString("foundUpdate", null)?.let(Updates::parseManifest)
+        set(v) = p.edit().putString("foundUpdate", v?.let(Updates::writeManifest)).apply()
+
+    /** The version the sheet has asked about, and the version whose line on Home was closed. */
+    var askedVersion: String?
+        get() = p.getString("askedVersion", null)
+        set(v) = p.edit().putString("askedVersion", v).apply()
+    var closedVersion: String?
+        get() = p.getString("closedVersion", null)
+        set(v) = p.edit().putString("closedVersion", v).apply()
+
+    /** Known only to the notification's own "Update" button: no other app can start the download. */
+    var updateKey: String?
+        get() = p.getString("updateKey", null)
+        set(v) = p.edit().putString("updateKey", v).apply()
 
     /** The version the "update available" notification was last shown for (shown once per version). */
     var notifiedVersion: String?

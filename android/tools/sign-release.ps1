@@ -49,7 +49,16 @@ $sha = (Get-FileHash $out -Algorithm SHA256).Hash.ToLower()
 
 # update.json goes on the release next to the APK: the app reads it to find updates without GitHub's
 # rate-limited API (core/Updates.kt parseManifest).
-$manifest = '{"version":"' + $version + '","size":' + (Get-Item $out).Length + ',"sha256":"' + $sha + '"}'
+# "news" is what the app's "Island x.y is here" lists: tools\whats-new.txt, first line the version, then one line each.
+$news = @()
+$list = Join-Path $PSScriptRoot "whats-new.txt"
+if (Test-Path $list) {
+    $lines = @([IO.File]::ReadAllLines($list) | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($lines.Count -gt 1 -and $lines[0] -eq $version) { $news = @($lines[1..($lines.Count - 1)] | Select-Object -First 5) }
+    else { Write-Warning "tools\whats-new.txt is not about $version, so the app won't say what is new." }
+}
+$manifest = [ordered]@{ version = $version; size = (Get-Item $out).Length; sha256 = $sha; news = $news } | ConvertTo-Json -Compress
+if ($manifest.Length -gt 4096) { throw "update.json is too long for the app (tools\whats-new.txt)" }
 [IO.File]::WriteAllText((Join-Path $dist "update.json"), $manifest + "`n")
 
 Write-Host ""

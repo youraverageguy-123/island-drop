@@ -271,6 +271,17 @@ class LanTest {
         assertFalse(server.tell("bye"))
     }
 
+    @Test fun `hears later that the PC disconnected it, and hanging up says so`() {
+        assertEquals("told=0", pc("goodbye", "1200"))                 // heard, but it stays: the PC will ask again
+        assertTrue("unpair" in events)
+        events.clear()
+        Thread {
+            for (i in 0 until 100) if ("unpair" !in events) Thread.sleep(20)
+            server.close()                                            // what the app does once it has forgotten the PC
+        }.start()
+        assertEquals("told=1", pc("goodbye", "6000"))
+    }
+
     @Test fun `a small picture comes with the file`() {
         val sizes = CopyOnWriteArrayList<Int>()
         onPut = { m, put ->

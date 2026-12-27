@@ -71,7 +71,12 @@ class Updater(private val context: Context) {
     fun check(): Updates.Release? {
         val fromManifest = runCatching { fetch(Updates.MANIFEST, json = false)?.let(Updates::parseManifest) }.getOrNull()
         val release = fromManifest ?: fetch(Updates.API, json = true)?.let(Updates::parseRelease) ?: return null
-        return if (Updates.isNewer(release.version, installedVersion(context))) release else null
+        val newer = if (Updates.isNewer(release.version, installedVersion(context))) release else null
+        val prefs = Prefs(context)
+        prefs.lastUpdateCheck = System.currentTimeMillis()
+        prefs.foundUpdate = newer
+        IslandState.update.value = newer
+        return newer
     }
 
     /** A small HTTPS answer as text, null if there is none (404). */

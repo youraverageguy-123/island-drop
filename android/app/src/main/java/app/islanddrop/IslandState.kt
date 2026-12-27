@@ -54,6 +54,11 @@ object IslandState {
     private val _forgotten = MutableStateFlow(0L)
     val forgotten: StateFlow<Long> = _forgotten
 
+    /** A newer Island, found by the service or by a screen; null while this one is the newest. */
+    val update = MutableStateFlow<app.islanddrop.core.Updates.Release?>(null)
+    /** The app is on the screen: it says things there, not with a notification. */
+    @Volatile var onScreen = false
+
     fun setStatus(s: String) { _status.value = s }
     fun historyChanged() { _history.update { it + 1 } }
     fun pairingChanged() { _pairing.update { it + 1 } }

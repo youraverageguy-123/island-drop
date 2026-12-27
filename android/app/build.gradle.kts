@@ -12,8 +12,8 @@ android {
         applicationId = "app.islanddrop"
         minSdk = 29          // MediaStore Downloads, scoped storage
         targetSdk = 35
-        versionCode = 16
-        versionName = "1.5.0"
+        versionCode = 17
+        versionName = "1.6.0"
     }
 
     buildTypes {

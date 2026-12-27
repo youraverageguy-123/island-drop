@@ -27,6 +27,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,6 +55,8 @@ fun HomeTab(a: MainActivity, openEntry: (String) -> Unit, typeText: () -> Unit, 
     val all = remember(historyVersion) { Stores.history(context).all() }
     val recent = remember(all) { all.take(5) }
     val show by Clicker.show.collectAsStateWithLifecycle()
+    val tickets by app.islanddrop.Tickets.all.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { app.islanddrop.Tickets.load(context) }
     val waiting = remember(all) { all.count { it.sent && it.status == "waiting" } }
     val pc = remember(pairingVersion) { a.prefs.pcName } ?: "Your PC"
     var closedTips by remember { mutableStateOf(a.prefs.closedTips) }
@@ -74,7 +77,9 @@ fun HomeTab(a: MainActivity, openEntry: (String) -> Unit, typeText: () -> Unit, 
             // With photos to flick, the island at the top says which PC and whether it is there.
             if (flicking) item(key = "newest") { NewestPhotos(a, photos!!, flick, link) }
             else item(key = "pc") { Box(side) { PcCard(pc, link, waiting) } }
+            if (a.updateLine.value) item(key = "update") { UpdateLine(a, side) }
             if (show != null) item(key = "clicker") { Box(side) { ClickerCard { Clicker.open(context) } } }
+            if (!tickets.isNullOrEmpty()) item(key = "ticket") { Box(side) { TicketCard(tickets!!) { t -> context.startActivity(app.islanddrop.TicketActivity.open(context, t.key)) } } }
             if (tip != null) item(key = "tip") { Box(side) { TipCard(tip) { close(tip.title) } } }
             if (access == Gallery.Access.None && PHOTOS_TIP !in closedTips) item(key = "allow") {
                 Box(side) { AllowPhotosCard({ a.askForPhotos() }) { close(PHOTOS_TIP) } }

@@ -91,6 +91,9 @@ class IslandService : Service() {
         const val ACTION_STOP_RING = "app.islanddrop.STOP_RING"
         const val ACTION_ALONG_HIDE = "app.islanddrop.ALONG_HIDE"
         const val ACTION_TIME_UP = "app.islanddrop.TIME_UP"
+        const val ACTION_UPDATE_LATER = "app.islanddrop.UPDATE_LATER"
+        /** The relay says when something is new. Looking anyway is only for a message that got lost on the way. */
+        private const val BEATS_PER_SYNC = 6
         private const val SPOTIFY = "com.spotify.music"
         const val EXTRA_ID = "id"
         const val EXTRA_TEXT = "text"
@@ -155,6 +158,7 @@ class IslandService : Service() {
         Clicker.tell = { kind, fields -> if (kind == "laser") lan?.tell(kind, fields) == true else sendSignal(kind, fields) }
         Sign.near = { kind, fields -> lan?.tell(kind, fields) == true }
         Sign.far = { kind, fields -> sendSignal(kind, fields) }
+        tools = PcTools(this, main) { kind, fields -> sendSignal(kind, fields) }.also { it.start() }
         Scan.tell = { id, state, pages, name ->
             scope.launch { sendSignal("scan-state", buildMap { put("id", id); put("state", state); put("pages", pages); name?.let { put("name", it) } }) }
         }
@@ -184,24 +188,39 @@ class IslandService : Service() {
                 delay(1_000L)                                  // at most one inbox check a second
             }
         }
-        scope.launch { while (isActive) { delay(5 * 60_000L); requestSync() } }   // safety net if a push was missed
-        scope.launch { while (isActive) { delay(60_000L); runCatching { dailyUpdateCheck() }; delay(59 * 60_000L) } }
+        scope.launch {
+            var beats = 0
+            while (isActive) {
+                delay(5 * 60_000L)
+                runCatching { tools?.beat() }                                                     // nothing of this uses the network
+                if (++beats % BEATS_PER_SYNC == 0) requestSync()
+            }
+        }
+        scope.launch { while (isActive) { delay(60_000L); runCatching { updateCheck() }; delay(59 * 60_000L) } }
     }
 
-    /** Once a day at most: a notification when GitHub has a newer Island (once per version). */
-    private fun dailyUpdateCheck() {
+    /** A few times a day: says it once per version when GitHub has a newer Island. Nothing is downloaded. */
+    private fun updateCheck() {
         if (!prefs.autoUpdate || !prefs.updateCheckDue()) return
-        prefs.lastUpdateCheck = System.currentTimeMillis()
+        prefs.lastUpdateCheck = System.currentTimeMillis()                                         // also when GitHub can't be reached
         val release = Updater(this).check() ?: return
-        if (prefs.notifiedVersion == release.version) return
+        if (prefs.notifiedVersion == release.version || prefs.askedVersion == release.version) return
         prefs.notifiedVersion = release.version
-        Notices.nm(this).notify(Notices.ID_UPDATE, Notices.update(this, release.version))
+        if (!IslandState.onScreen) Notices.nm(this).notify(Notices.ID_UPDATE, Notices.update(this, release))
     }
+
+    private var tools: PcTools? = null
+    /** Something besides the battery is new for the PC. */
+    internal fun stateChanged() { scope.launch { sendStatus() } }
+    /** Away from the main thread, which may not use the network. */
+    internal fun off(work: () -> Unit) { scope.launch { work() } }
 
     private fun requestSync() { syncRequests.trySend(Unit) }
 
     override fun onDestroy() {
         Scan.tell = null
+        tools?.close()
+        tools = null
         Along.clear(this)
         Sign.near = null
         Sign.far = null
@@ -236,6 +255,7 @@ class IslandService : Service() {
             ACTION_STOP_RING -> stopRinging()
             ACTION_ALONG_HIDE -> id?.let { Along.hide(it) }
             ACTION_TIME_UP -> Along.check()
+            ACTION_UPDATE_LATER -> { id?.let { prefs.askedVersion = it }; Notices.nm(this).cancel(Notices.ID_UPDATE) }
             ACTION_COPY -> id?.let { key ->
                 Stores.history(this).all().firstOrNull { it.id == key }?.let { Clip.copy(this, it) }
             }
@@ -296,6 +316,7 @@ class IslandService : Service() {
         if (pcName != null && pcName != prefs.pcName) prefs.pcName = pcName
         val link = if (lan?.connected == true) IslandState.Link.Wifi else if (relayUp) IslandState.Link.Relay else IslandState.Link.None
         IslandState.setLink(link)
+        tools?.link(near = link == IslandState.Link.Wifi, any = link != IslandState.Link.None)
         val pc = prefs.pcName ?: "your PC"
         setStatus(when (link) {
             IslandState.Link.Wifi -> "Connected to $pc on this Wi-Fi"
@@ -680,6 +701,7 @@ class IslandService : Service() {
     private fun onBattery(level: Int, charging: Boolean) {
         batteryLevel = level
         batteryCharging = charging
+        tools?.battery(level, charging)
         val crossed = (sentLevel > 20 && level <= 20) || (sentLevel > 10 && level <= 10) || (sentLevel in 0..99 && level >= 100)
         val due = level != sentLevel && System.currentTimeMillis() - sentAt >= 120_000L
         if (sentLevel < 0 || charging != sentCharging || crossed || due) sendStatus()
@@ -688,8 +710,9 @@ class IslandService : Service() {
     @Synchronized
     internal fun sendStatus() {
         if (batteryLevel < 0) return
+        val tools = tools
         if (sendSignal("status", mapOf("battery" to batteryLevel, "charging" to batteryCharging, "name" to deviceName(),
-                "can" to "take-back scan click watch tray sign along"))) {
+                "can" to "take-back scan click watch tray sign along " + (tools?.can ?: "")) + (tools?.state() ?: emptyMap()))) {
             sentLevel = batteryLevel
             sentCharging = batteryCharging
             sentAt = System.currentTimeMillis()
@@ -806,7 +829,7 @@ class IslandService : Service() {
     internal fun onSignal(kind: String, body: Map<String, Any?>, t: Long?) {
         when (kind) {
             "received" -> (body["id"] as? String)?.let { markDelivered(setOf(it)) }
-            "status-request" -> sendStatus()
+            "status-request" -> { tools?.wanted(body); sendStatus() }
             "take-back" -> (body["id"] as? String)?.let { giveBack(it) }
             "returnable" -> (body["id"] as? String)?.takeIf { it.length <= 64 }?.let { Stores.sentBack.offered(it, body["seconds"] as? Double ?: 0.0) }
             "took-back" -> (body["id"] as? String)?.let { tookBack(it, body["how"] as? String) }
@@ -816,6 +839,7 @@ class IslandService : Service() {
             "sign-stop" -> (body["id"] as? String)?.let { main.post { Sign.stopFromPc(this, it) } }
             "sign-again" -> (body["id"] as? String)?.let { Sign.again(it) }
             "along" -> Along.heard(this, body)
+            "number", "ticket", "note", "buds", "buds-go" -> tools?.onSignal(kind, body)
             "present" -> main.post { presenting(body) }
             "watch" -> main.post { goOnWatching(body) }
             "tray", "tray-get", "tray-drop" -> if (t == null) SharedTray.onSignal(kind, body)   // on this Wi-Fi only

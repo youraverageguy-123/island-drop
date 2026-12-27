@@ -26,7 +26,20 @@ object Updates {
     const val MAX_APK_BYTES = 100L * 1024 * 1024
     const val MAX_JSON_BYTES = 512 * 1024
 
-    data class Release(val version: String, val url: String, val size: Long, val sha256: String, val notes: String)
+    /** `news`: what is new, in a few short plain lines (written by whoever made the release: untrusted text). */
+    data class Release(val version: String, val url: String, val size: Long, val sha256: String, val news: List<String> = emptyList())
+
+    const val MOST_NEWS = 5
+    private const val LONGEST_NEWS = 110
+
+    /** One line of plain text: no control or direction-changing characters, no Markdown, not too long. */
+    private fun plain(line: String): String {
+        val t = line.filter { !it.isISOControl() && it.category != CharCategory.FORMAT && it.category != CharCategory.SURROGATE }
+            .replace("**", "").replace("`", "").replace(Regex("""\[([^\]]*)]\([^)]*\)"""), "$1").trim()
+        return if (t.length <= LONGEST_NEWS) t else t.take(LONGEST_NEWS - 1).trimEnd() + "\u2026"
+    }
+
+    private fun news(lines: List<String>) = lines.map(::plain).filter { it.isNotEmpty() }.take(MOST_NEWS)
 
     /** "v1.1.0" or "1.1" → [1, 1, 0] / [1, 1]; null for anything else (pre-release tags such as 1.2-beta too). */
     fun parseVersion(v: String): List<Int>? {
@@ -70,12 +83,14 @@ object Updates {
         if (!digest.startsWith("sha256:")) return null
         val hex = digest.removePrefix("sha256:").lowercase()
         if (hex.length != 64 || !hex.all { it in '0'..'9' || it in 'a'..'f' }) return null
-        val notes = (m["body"] as? String)?.take(2000) ?: ""
-        return Release(version.joinToString("."), url, size, hex, notes)
+        // The release page's text: only its list, not the paragraphs around it.
+        val list = (m["body"] as? String ?: "").take(4000).lines().map { it.trim() }.filter { it.startsWith("- ") || it.startsWith("* ") }.map { it.drop(2) }
+        return Release(version.joinToString("."), url, size, hex, news(list))
     }
 
     /**
-     * The release described by update.json: {"version": "1.2.2", "size": 3346601, "sha256": "<64 hex>"}. The APK's
+     * The release described by update.json: {"version": "1.2.2", "size": 3346601, "sha256": "<64 hex>"}, with an
+     * optional "news": ["What is new, one line each"]. The APK's
      * address is built from the checked version (never read from the file), the same one the API check accepts.
      */
     fun parseManifest(json: String): Release? {
@@ -87,7 +102,20 @@ object Updates {
         val hex = (m["sha256"] as? String)?.lowercase() ?: return null
         if (hex.length != 64 || !hex.all { it in '0'..'9' || it in 'a'..'f' }) return null
         val v = version.joinToString(".")
-        return Release(v, "${DOWNLOAD_PREFIX}v$v/$ASSET", size, hex, "")
+        return Release(v, "${DOWNLOAD_PREFIX}v$v/$ASSET", size, hex, news((m["news"] as? List<*>).orEmpty().take(20).mapNotNull { it as? String }))
+    }
+
+    /** What parseManifest reads back: a found update is kept in the settings until it is installed. */
+    fun writeManifest(r: Release): String =
+        MiniJson.write(mapOf("version" to r.version, "size" to r.size, "sha256" to r.sha256, "news" to r.news))
+
+    enum class Tell { Nothing, Line, Sheet }
+
+    /** What the open app shows about `found`: the sheet once per version, then a line until that is closed too. */
+    fun tell(found: Release?, installed: String, asked: String?, closed: String?): Tell = when {
+        found == null || !isNewer(found.version, installed) || closed == found.version -> Tell.Nothing
+        asked == found.version -> Tell.Line
+        else -> Tell.Sheet
     }
 
     /**
