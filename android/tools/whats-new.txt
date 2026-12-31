@@ -1,3 +1,4 @@
-1.6.1
+1.6.2
+Updating inside the app works on Android 10 and 13 too: it stopped at "couldn't read the download's signature"
 Lay the phone on its face and the PC goes quiet: now also with the screen on, and away from your Wi-Fi
 See how far your PC's downloads are, how fast, and how long they still take

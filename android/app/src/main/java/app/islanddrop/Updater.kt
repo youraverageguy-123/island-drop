@@ -1,5 +1,6 @@
 package app.islanddrop
 
+import android.annotation.SuppressLint
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
@@ -168,7 +169,11 @@ class Updater(private val context: Context) {
      */
     private fun verifyApk(file: File): String? = runCatching {
         val pm = context.packageManager
-        val apk = pm.getPackageArchiveInfo(file.path, PackageManager.GET_SIGNING_CERTIFICATES)
+        // Both flags: Android 10 and 13 read a file's signature only for the old one, and leave signingInfo empty without
+        // it. What is compared below is signingInfo all the same.
+        @Suppress("DEPRECATION")
+        @SuppressLint("PackageManagerGetSignatures")
+        val apk = pm.getPackageArchiveInfo(file.path, PackageManager.GET_SIGNATURES or PackageManager.GET_SIGNING_CERTIFICATES)
             ?: return "the download isn't a valid app"
         val installed = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
         when {
