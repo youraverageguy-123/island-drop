@@ -95,13 +95,13 @@ object Along {
             t.state == AlongList.WRONG -> "It got stuck on your PC"
             silent -> "Last heard from your PC at ${DateFormat.getTimeFormat(c).format(Date(heardAt))}"
             t.state == AlongList.WAITING -> "Paused on your PC"
-            t.percent != null -> "${t.percent}% on your PC"
-            else -> "On your PC"
+            else -> AlongList.line(t)
         }
         val b = Notification.Builder(c, if (s.alert) Notices.CH_INCOMING else Notices.CH_ACTIVITY)
             .setSmallIcon(R.drawable.ic_stat_island)
             .setContentTitle(if (t.ready && t.timer) "Time\u2019s up" else t.title)
             .setContentText(text)
+            .setSubText(if (!done && !t.timer) "Your PC" else null)
             .setContentIntent(Notices.openApp(c))
             .setDeleteIntent(Notices.serviceAction(c, IslandService.ACTION_ALONG_HIDE, t.key, 20 + s.slot))
             .setOngoing(!done)
@@ -110,6 +110,8 @@ object Along {
             .setShowWhen(false)
         val percent = t.percent
         if (!done && percent != null) b.setProgress(100, percent, false)
+        // Nobody knows how large it gets: a bar that runs, as long as the PC is heard and it moves.
+        else if (!done && !t.timer && t.state == AlongList.GOING) b.setProgress(0, 0, !quiet)
         t.endsAt?.let { b.setShowWhen(true).setUsesChronometer(true).setChronometerCountDown(true).setWhen(System.currentTimeMillis() + it - SystemClock.elapsedRealtime()) }
         // One chip next to the clock, for the first of them.
         if (!done && list.now().firstOrNull { !it.thing.ready }?.slot == s.slot) LiveChip.ask(b, if (t.endsAt != null) null else if (percent != null) "$percent%" else "PC")

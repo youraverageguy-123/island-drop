@@ -316,7 +316,7 @@ class IslandService : Service() {
         if (pcName != null && pcName != prefs.pcName) prefs.pcName = pcName
         val link = if (lan?.connected == true) IslandState.Link.Wifi else if (relayUp) IslandState.Link.Relay else IslandState.Link.None
         IslandState.setLink(link)
-        tools?.link(near = link == IslandState.Link.Wifi, any = link != IslandState.Link.None)
+        tools?.link(link != IslandState.Link.None)
         val pc = prefs.pcName ?: "your PC"
         setStatus(when (link) {
             IslandState.Link.Wifi -> "Connected to $pc on this Wi-Fi"
@@ -712,7 +712,7 @@ class IslandService : Service() {
         if (batteryLevel < 0) return
         val tools = tools
         if (sendSignal("status", mapOf("battery" to batteryLevel, "charging" to batteryCharging, "name" to deviceName(),
-                "can" to "take-back scan click watch tray sign along " + (tools?.can ?: "")) + (tools?.state() ?: emptyMap()))) {
+                "can" to "take-back scan click watch tray sign along amounts " + (tools?.can ?: "")) + (tools?.state() ?: emptyMap()))) {
             sentLevel = batteryLevel
             sentCharging = batteryCharging
             sentAt = System.currentTimeMillis()

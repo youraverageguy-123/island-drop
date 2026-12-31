@@ -100,6 +100,43 @@ class PcToolsTest {
         assertNull(lie(0L to pocket, 900L to pocket, 2000L to pocket))        // leaning in a bag: not sure, nothing is said
     }
 
+    @Test fun layingThePhoneDownIsSeenWithTheScreenOnAndOff() {
+        val w = FaceWatch()
+        fun feel(from: Long, to: Long, z: Float): List<Boolean> { val out = ArrayList<Boolean>(); var t = from; while (t <= to) { w.feel(0.3f, 0.2f, z, t)?.let { out.add(it) }; t += 200 }; return out }
+        assertFalse(w.reads(0))
+        w.lit = true
+        assertTrue(w.reads(0))
+        assertEquals(emptyList<Boolean>(), feel(0, 5_000, 7f))              // in the hand
+        assertEquals(listOf(true), feel(5_200, 20_000, -9.8f))              // once, however long it lies there
+        assertEquals(listOf(false), feel(20_200, 22_000, 9.8f))
+        // Reading on one's back, for minutes
+        val hand = Random(3)
+        for (t in 23_000L..200_000L step 200) assertNull(w.feel(0.3f + hand.nextFloat() * 0.5f, 0.2f + hand.nextFloat() * 0.5f, -9.6f - hand.nextFloat() * 0.4f, t))
+        w.feel(0f, 0f, 9.8f, 200_200)
+        // The screen goes off first, then it is laid down
+        w.lit = false
+        w.look(230_000, 10_000)
+        assertTrue(w.reads(234_000))
+        assertEquals(emptyList<Boolean>(), feel(230_000, 234_000, 6f))      // still in the hand: it goes on looking
+        assertTrue(w.reads(234_200))
+        assertEquals(listOf(true), feel(234_200, 236_000, -9.8f))
+        assertFalse(w.reads(236_200))                                       // seen, nothing is read any more
+        w.look(250_000, 4_000)
+        assertEquals(emptyList<Boolean>(), feel(250_000, 253_800, -9.8f))
+        assertFalse(w.reads(254_001))
+        w.look(260_000, 4_000)
+        assertEquals(listOf(false), feel(260_000, 261_000, 9.8f))
+    }
+
+    /** What the PC really sends: one object, in which "kind" is the name of the message. */
+    @Test fun aTicketIsKnownAsOne() {
+        val dots = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(56))
+        val sent = "{\"kind\":\"ticket\",\"id\":\"12345678-1\",\"n\":1,\"of\":1,\"sort\":\"cinema\",\"name\":\"Ticket.pdf\",\"when\":\"Sat 30 Jan, 19:40\",\"at\":${now + 48 * hour},\"seat\":\"Row 7, Seat 12\",\"size\":21,\"bits\":\"$dots\"}"
+        val m = MiniJson.parse(sent).asMap()
+        assertEquals("ticket", m["kind"])
+        assertEquals("cinema", Ticket.read(m, "k", now)?.kind)
+    }
+
     @Test fun onlyPlainNumbers() {
         assertEquals("+919876543210", PhoneNumber.valid("+919876543210"))
         assertEquals("112233", PhoneNumber.valid("112233"))

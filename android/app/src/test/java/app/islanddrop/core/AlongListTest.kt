@@ -46,6 +46,20 @@ class AlongListTest {
         assertNull("paused: it has no end", AlongList().take(listOf(item("timer", s = 1, left = 50, timer = true)), 0).show.single().thing.endsAt)
     }
 
+    @Test fun `it says how far, how much and how fast`() {
+        fun line(vararg more: Pair<String, Any?>) = AlongList.line(AlongList().take(listOf(mapOf("k" to "a", "t" to "Film", "s" to 0.0) + more), 0).show.single().thing)
+        java.util.Locale.setDefault(java.util.Locale.ENGLISH)
+        assertEquals("43%, 3 min left", line("p" to 43.0, "left" to 170.0, "d" to 5e8, "r" to 4e6))
+        assertEquals("43%, 3.81 MB/s", line("p" to 43.0, "d" to 5e8, "r" to 4e6))
+        assertEquals("43%", line("p" to 43.0))
+        assertEquals("1.12 GB so far, 8.01 MB/s", line("d" to 1.2e9, "r" to 8.4e6))
+        assertEquals("1.12 GB so far", line("d" to 1.2e9, "r" to 0.0))
+        assertEquals("an older island on the PC", "On your PC", line())
+        assertEquals("nonsense is left out", "On your PC", line("d" to -5.0, "r" to 1e300, "left" to -1.0))
+        assertEquals("less than a minute left", AlongList.left(59)); assertEquals("90 min left", AlongList.left(5_390)); assertEquals("2 h left", AlongList.left(7_000))
+        assertEquals("950 B", AlongList.size(950)); assertEquals("0.98 KB", AlongList.size(1_000))
+    }
+
     @Test fun `swiped away stays away until there is news`() {
         val a = AlongList()
         a.take(listOf(item("a", 1), item("b", 1)), 0)

@@ -12,6 +12,8 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.TriggerEvent
+import android.hardware.TriggerEventListener
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.Uri
@@ -24,7 +26,7 @@ import android.provider.Settings
 import android.telephony.PhoneNumberUtils
 import android.telephony.TelephonyManager
 import app.islanddrop.core.Drain
-import app.islanddrop.core.FaceSense
+import app.islanddrop.core.FaceWatch
 import app.islanddrop.core.MiniJson
 import app.islanddrop.core.PhoneNumber
 import app.islanddrop.core.Ticket
@@ -106,8 +108,8 @@ class PcTools(private val service: IslandService, private val main: Handler, pri
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
                 AlarmManager.ACTION_NEXT_ALARM_CLOCK_CHANGED -> if (nextAlarm() != toldAlarm) service.stateChanged()
-                Intent.ACTION_SCREEN_OFF -> if (!charging && level >= 0) drain.rest(level, SystemClock.elapsedRealtime())
-                Intent.ACTION_SCREEN_ON -> { battery(level, charging); drain.stir(); face.look() }
+                Intent.ACTION_SCREEN_OFF -> { if (!charging && level >= 0) drain.rest(level, SystemClock.elapsedRealtime()); face.screen(false) }
+                Intent.ACTION_SCREEN_ON -> { battery(level, charging); drain.stir(); face.screen(true) }
             }
         }
     }
@@ -136,36 +138,36 @@ class PcTools(private val service: IslandService, private val main: Handler, pri
         face.close()
     }
 
-    @Volatile private var near = false
-    @Volatile private var any = false
+    @Volatile private var here = false
     private val gone = Runnable {
-        if (!near) face.want(false)
-        if (!any) noteOff()
+        if (!here) { face.want(false); noteOff() }
     }
     private fun noteOff() {
         DoorNote.now.value = null
         Notices.nm(service).cancel(Notices.ID_NOTE)
     }
 
-    /** A connection to the PC came or went. near: on this Wi-Fi, the only place where laying the phone down means anything to the PC. */
-    fun link(near: Boolean, any: Boolean) {
-        this.near = near
-        this.any = any
+    /** A connection to the PC came or went, on this Wi-Fi or over the internet: all of this works the same way over both. */
+    fun link(here: Boolean) {
+        this.here = here
         main.removeCallbacks(gone)
-        if (near) wants()
-        if (!near) main.postDelayed(gone, 3 * 60_000L)             // a short gap changes nothing
+        if (here) wants() else main.postDelayed(gone, 3 * 60_000L) // a short gap changes nothing
     }
 
     /** With each question for this phone's state the PC says what it would like to hear about by itself. Kept, as this app may be started again in between. */
     fun wanted(body: Map<String, Any?>) {
         val w = body["wants"] as? String ?: return
         prefs.edit().putString("pcWants", w.take(100)).apply()
-        if (near) wants()
+        if (here) wants()
     }
-    private fun wants() = face.want("face" in (prefs.getString("pcWants", "") ?: "").split(' '))
+    private fun wants() {
+        face.want("face" in (prefs.getString("pcWants", "") ?: "").split(' '))
+        face.again()
+    }
 
     /** Every five minutes. */
     fun beat() {
+        face.look(3_000)
         val now = System.currentTimeMillis()
         val due = Tickets.load(service).firstOrNull { Ticket.due(it, now) }
         val nm = Notices.nm(service)
@@ -264,76 +266,102 @@ class PcTools(private val service: IslandService, private val main: Handler, pri
     }
 
     /**
-     * Phone face down. What runs while the PC wants to know is the sensor above the screen, which reports only when something comes
-     * close; the phone's position is read for a few seconds after that, and while it is being turned back.
+     * Phone face down. While the screen is on its position is read five times a second, as turning the picture does anyway. With the
+     * screen off it is read for some seconds only: right after it went off, when something comes close to the screen, when the phone
+     * comes to rest or is moved, and every five minutes. The sensor for "close" alone is not enough: on some phones only a finger sets it off.
      */
     private inner class Face : SensorEventListener {
         private val sensors = service.getSystemService(SensorManager::class.java)
+        private val power = service.getSystemService(PowerManager::class.java)
         private val near = sensors?.getDefaultSensor(Sensor.TYPE_PROXIMITY)
         private val weight = sensors?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-        val possible = near != null && weight != null
-        private val sense = FaceSense()
-        private val wake = service.getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "island:face").apply { setReferenceCounted(false) }
+        private val rests = sensors?.getDefaultSensor(Sensor.TYPE_STATIONARY_DETECT)
+        private val moves = sensors?.getDefaultSensor(Sensor.TYPE_MOTION_DETECT)
+        val possible = weight != null
+        private val watch = FaceWatch()
+        private val wake = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "island:face").apply { setReferenceCounted(false) }
         private var thread: HandlerThread? = null
         private var hand: Handler? = null
         private var on = false
-        private var looking = false
-        private var until = 0L
-        private var down = false
+        private var reading = false
+        private val rested: TriggerEventListener = object : TriggerEventListener() {
+            override fun onTrigger(e: TriggerEvent?) { look(4_000); arm(moved, moves) }
+        }
+        private val moved: TriggerEventListener = object : TriggerEventListener() {
+            override fun onTrigger(e: TriggerEvent?) { look(6_000); arm(rested, rests) }
+        }
+
+        @Synchronized
+        private fun arm(listener: TriggerEventListener, sensor: Sensor?) {
+            if (on && !watch.lit && sensor != null) runCatching { sensors.requestTriggerSensor(listener, sensor) }
+        }
 
         @Synchronized
         fun want(yes: Boolean) {
             if (!possible || yes == on) return
-            on = yes
-            if (yes) {
-                val t = HandlerThread("face").apply { start() }
-                thread = t
-                hand = Handler(t.looper)
-                sensors.registerListener(this, near, SensorManager.SENSOR_DELAY_NORMAL, hand)
-            } else close()
+            if (!yes) return close()
+            on = true
+            val t = HandlerThread("face").apply { start() }
+            thread = t
+            hand = Handler(t.looper)
+            watch.lit = power.isInteractive
+            if (near != null) sensors.registerListener(this, near, SensorManager.SENSOR_DELAY_NORMAL, hand)
+            if (!watch.lit) { look(4_000); arm(rested, rests) }
+            read()
         }
 
         @Synchronized
         fun close() {
             on = false
             sensors?.unregisterListener(this)
-            looking = false
+            for ((l, s) in listOf(rested to rests, moved to moves)) if (s != null) runCatching { sensors?.cancelTriggerSensor(l, s) }
+            reading = false
             if (wake.isHeld) runCatching { wake.release() }
             thread?.quitSafely()
             thread = null
             hand = null
-            if (down) { down = false; hush(false) }
+            if (watch.down) { watch.down = false; hush(false) }
         }
 
-        /** For four seconds at most. */
         @Synchronized
-        fun look() {
-            val h = hand ?: return
+        fun screen(lit: Boolean) {
             if (!on) return
-            until = SystemClock.elapsedRealtime() + 4_000
-            if (looking) return
-            looking = true
-            sense.begin()
-            runCatching { wake.acquire(5_000) }
-            sensors.registerListener(this, weight, SensorManager.SENSOR_DELAY_UI, h)
+            watch.lit = lit
+            if (lit) {
+                for ((l, s) in listOf(rested to rests, moved to moves)) if (s != null) runCatching { sensors.cancelTriggerSensor(l, s) }
+                read()
+            } else {
+                look(10_000)                                        // switched off, then laid down
+                arm(rested, rests)
+            }
         }
 
         @Synchronized
-        private fun enough() {
-            looking = false
-            sensors.unregisterListener(this, weight)
-            if (wake.isHeld) runCatching { wake.release() }
+        fun look(ms: Long) {
+            if (!on) return
+            watch.look(SystemClock.elapsedRealtime(), ms)
+            if (!watch.lit) runCatching { wake.acquire(ms + 1_000) }
+            read()
+        }
+
+        /** The PC may have missed it: it was away, or has only just been started. */
+        fun again() { if (watch.down) service.off { send("face", mapOf("down" to true)) } }
+
+        @Synchronized
+        private fun read() {
+            val yes = on && watch.reads(SystemClock.elapsedRealtime())
+            if (yes == reading) return
+            reading = yes
+            if (yes) { watch.begin(); sensors.registerListener(this, weight, SensorManager.SENSOR_DELAY_NORMAL, hand) }
+            else { sensors.unregisterListener(this, weight); if (wake.isHeld) runCatching { wake.release() } }
         }
 
         override fun onSensorChanged(e: SensorEvent) {
-            if (e.sensor.type == Sensor.TYPE_PROXIMITY) return look()
-            if (!looking) return
-            val now = SystemClock.elapsedRealtime()
-            val said = sense.feel(e.values[0], e.values[1], e.values[2], now)
-            if (said == null && now < until) return
-            enough()
-            if (said == null || said == down) return
-            down = said
+            if (e.sensor.type == Sensor.TYPE_PROXIMITY) { watch.close = e.values[0] < e.sensor.maximumRange; return look(4_000) }
+            val said = synchronized(this) {
+                if (!reading) return
+                watch.feel(e.values[0], e.values[1], e.values[2], SystemClock.elapsedRealtime()).also { read() }
+            } ?: return
             hush(said)
             service.off { send("face", mapOf("down" to said)) }
         }

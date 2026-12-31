@@ -5,7 +5,8 @@ package app.islanddrop.core
  * become ready, and what goes. Times are this phone's clock since it was switched on, in milliseconds.
  */
 class AlongList {
-    data class Thing(val key: String, val title: String, val percent: Int?, val state: Int, val timer: Boolean, val endsAt: Long?) {
+    data class Thing(val key: String, val title: String, val percent: Int?, val state: Int, val timer: Boolean, val endsAt: Long?,
+                     val done: Long? = null, val rate: Long? = null, val left: Int? = null) {
         val ready get() = state == READY
     }
     /** `alert`: it is news worth a sound (ready, or something is wrong with it). */
@@ -68,10 +69,34 @@ class AlongList {
         val percent = (m["p"] as? Double)?.takeIf { it in 0.0..100.0 }?.toInt()
         val timer = m["timer"] == true
         val left = (m["left"] as? Double)?.takeIf { it in 0.0..1e6 }
-        return Thing(key, title, percent, state, timer, if (state == GOING && timer && left != null) now + (left * 1000).toLong() else null)
+        // How much has come, how fast, and for how long still: only for what is going on, and never of a timer.
+        val going = state == GOING && !timer
+        val done = (m["d"] as? Double)?.takeIf { it in 1.0..1e16 && state != READY && !timer }?.toLong()
+        val rate = (m["r"] as? Double)?.takeIf { it in 1.0..1e12 && going }?.toLong()
+        return Thing(key, title, percent, state, timer, if (state == GOING && timer && left != null) now + (left * 1000).toLong() else null,
+            done, rate, left?.takeIf { going && it >= 1 }?.toInt())
     }
 
     companion object {
+        /** "1.2 GB", as the island on the PC writes it. */
+        fun size(bytes: Long): String {
+            var v = bytes.toDouble()
+            var u = 0
+            while (u < 4 && v >= 1000) { v /= 1024; u++ }
+            if (u == 0) return "$bytes B"
+            return String.format(java.util.Locale.getDefault(), if (v >= 99.95) "%.0f" else if (v >= 9.995) "%.1f" else "%.2f", v) + " " + arrayOf("B", "KB", "MB", "GB", "TB")[u]
+        }
+        fun left(seconds: Int): String = when {
+            seconds < 60 -> "less than a minute left"
+            seconds < 5_400 -> "${(seconds + 30) / 60} min left"
+            else -> "${(seconds + 1_800) / 3_600} h left"
+        }
+        /** One line for something that is going on. */
+        fun line(t: Thing): String = when {
+            t.percent != null -> listOfNotNull("${t.percent}%", t.left?.let { left(it) } ?: t.rate?.let { size(it) + "/s" }).joinToString(", ")
+            t.done != null -> listOfNotNull("${size(t.done)} so far", t.rate?.let { size(it) + "/s" }).joinToString(", ")
+            else -> "On your PC"
+        }
         const val SLOTS = 3
         const val GOING = 0
         const val WAITING = 1
