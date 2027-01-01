@@ -1,63 +1,28 @@
-# Island for Android
+# The Island app
 
-The native phone app for Island Drop. It replaces the web app (`relay/public/`) on the phone for the parts a
-web app can't do:
+Kotlin and Jetpack Compose, Android 10 or later. What it does, with pictures, and how to set it up is on the [front page](../README.md). This page is for building it, and for looking up details.
 
-- **Home, History and Settings** tabs in the island's black-and-pill look. Home has big Send buttons (photos,
-  files, clipboard, typed text), live transfers with speed and time left, and recent items with one-tap Copy.
-- **Copy anything you received:** a Copy button on every history item, in the notification and on the pop-up
-  card; swipe an item right to copy it. Images from the PC are copied as they arrive (switch: **Copy received
-  images**), ready to paste into WhatsApp, Gboard or any app that takes pasted images.
-- **History** with search, filters (sent, received, images, files, text), a photo grid, a detail view with a
-  large preview, swipe left to remove, and long-press to select several. Clearing the list has Undo too; only the
-  bin on selected items can delete the files themselves, and it asks first.
-- **Shared tray:** swipe left to take something off, or clear it with the bin, with Undo. The files stay.
-- **Share → Island sends straight away** and shows a sheet with what is going, progress, speed and time left
-  (close it any time; the notification keeps the progress and Cancel).
-- **Files from the PC arrive while the app is closed.** They come out of an island around the camera, over any app;
-  several files at once share one pill with one ring.
-  Anywhere else (another app, or the lock screen) you get a heads-up notification. Both have **Pause** and
-  **Decline**. Doing nothing accepts. Declining stops the transfer, deletes it from the relay, and leaves nothing
-  on the phone. Tapping outside the card, or swiping it up, only hides it.
-- **Choose where files go:** any folder (system folder picker), or the default `Downloads/Island`.
-- **The PC sees the phone's battery** (expanded clock, plus a pill on plug / unplug / full / low), and
-  **Ring my phone** on the PC rings it at alarm volume for up to a minute, even on silent. Stop it from the
-  notification, from the pill on the PC, or from the same menu.
-- **Clipboard from the PC:** with automatic sync on in the PC mod, text you copy on the PC is on the phone's
-  clipboard a moment later (switch: **Copy from my PC automatically**). The other way round stays one tap
-  (Android doesn't let apps read the clipboard in the background).
-- **Sign with your finger:** the PC asks for a signature, the phone becomes a pad, and the ink appears on the PC while you write.
-  The phone doesn't keep it.
-- **What the PC is doing comes along:** lock the PC, and its focus timer, downloads and exports show here with their progress,
-  tell you when they are ready, and leave again when you are back. The timer rings even if the PC is out of reach.
-- **Links from the PC can open straight away** (switch: **Open links from my PC**; needs "Display over other apps").
-- **Updates itself:** About › **Check for updates** (and once a day by itself) looks at this project's GitHub
-  releases. A new APK is only installed if its size and SHA-256 match the release, and Android still asks you to
-  confirm. It must also be the same app, a newer version, and signed with Island's key, which Android checks too.
-- Interrupted downloads resume where they stopped. The relay's replay protection and direction binding apply
-  as on the PC (`PROTOCOL.md`).
+## What is where in the app
 
-It speaks the same protocol as the PC mod and the web app. The battery and ring features use signals
-(`PROTOCOL.md` "Signals"), which need the current relay and PC mod.
+- **Home:** the newest photos (flick one up to send it), **Photos**, **Files**, **Paste** and **Text**, the shared tray, a ticket while it matters, and what was sent and received last, with **Copy** on every item.
+- **History:** search, filters (sent, received, images, files, text), a photo grid, and a page for each item with a large preview. Swipe right to copy, left to remove, press and hold to select several. Clearing the list has **Undo** too. Only the bin on selected items can delete the files themselves, and it asks first.
+- **Settings:** where files go, **Receive automatically**, **Island around the camera**, what gets copied, links from the PC, **Newest photos on my PC**, **Quiet on its face**, the permissions, **Disconnect**, and updates.
+- **Share → Island** sends straight away and shows what is going, its speed and the time left. Close it any time: the notification keeps the progress and **Cancel**.
 
-## Install on the phone
-1. On the phone, download `Island.apk` from the
-   [latest release](https://github.com/youraverageguy-123/island-drop/releases/latest) and open it. Allow
-   "Install unknown apps" for your browser (or file manager) when Android asks. Needs Android 10 or later.
-   Or, with USB debugging on: `adb install -r android\dist\Island.apk` (the same APK is in `android/dist/`).
-2. Open **Island** and tap **Scan pairing QR**. On the PC: right-click the island → **Island Drop** →
-   **Show pairing code** (or **Pair phone…**).
-3. Under **Permissions**, allow what it lists:
-   - **Notifications**: the pop-ups.
-   - **Battery: Unrestricted**: otherwise Android (and Samsung's battery saver) cuts the connection while the
-     phone sleeps.
-   - **Display over other apps**: for the island around the camera, over any app. Without it you get the
-     notification instead.
-4. If you used the web app before, remove its home-screen icon (or turn off its notifications), so you don't get
-   two pop-ups for the same file.
+## How it behaves
 
-The app keeps a tiny connection to your relay. Android requires a permanent notification for that. It's in the
-silent **Connection** channel; long-press it → turn the channel off to hide it.
+- **Files from the PC arrive while the app is closed.** They come out of an island around the camera, over any app. Several files at once share one pill with one ring. On the lock screen, or without "Display over other apps", you get a notification instead. Both have **Pause** and **Decline**. Doing nothing accepts. Declining stops the transfer and leaves nothing on the phone. A tap outside the card only hides it.
+- **Interrupted downloads** go on where they stopped.
+- **The PC sees the phone's battery**, and **Ring my phone** rings it at alarm volume for up to a minute, even on silent. Stop it on the phone or on the PC.
+- **Clipboard:** with automatic sync switched on in the PC's island, text you copy there is on the phone's clipboard a moment later. The other way round stays one tap, because Android doesn't let apps read the clipboard in the background.
+- **The connection:** on the same Wi-Fi the app keeps a small connection straight to the PC. With a relay it also keeps one to that. Android requires a permanent notification for it. It is in the silent **Connection** channel. Press and hold it and turn the channel off to hide it.
+- **Updates:** the app asks github.com a few times a day whether there is a new version, unless you switch that off. An update is only installed if its size and SHA-256 match the release, and if it is the same app, a newer version and signed with Island's key. Android still asks you to confirm.
+
+It speaks the same protocol as the PC ([`PROTOCOL.md`](../PROTOCOL.md)).
+
+**With a USB cable**, and USB debugging switched on, `adb install -r android\dist\Island.apk` installs the released file, which is also in [`dist/`](dist/).
+
+**Coming from the web app?** Remove its icon from the home screen, or turn off its notifications, so that you don't get two pop-ups for the same file.
 
 ## Build
 Needs JDK 17+ and the Android SDK (platform 35, build-tools 35). `tools\gradle.ps1` finds them, writes
@@ -93,7 +58,7 @@ people already have.
 Attach both `dist\Island.apk` and `dist\update.json` (written by `sign-release.ps1`) to the GitHub release. The app
 finds updates through `update.json`, because GitHub's API allows only 60 checks an hour per internet address (a whole
 mobile network can share one). It falls back to the API for releases without it.
-The release build is shrunk with R8 (`app/proguard-rules.pro`), about 3 MB; the unit tests run on the debug build,
+The release build is shrunk with R8 (`app/proguard-rules.pro`), under 4 MB; the unit tests run on the debug build,
 so try a release build on a phone before publishing it.
 
 ## Tests

@@ -59,6 +59,30 @@ with its own role and the tag fails otherwise.
 
 `t` is the sender's clock in Unix milliseconds when it created the message.
 
+### Links to open
+
+A text whose `mime` is `text/uri-list` is one web link that its sender dropped on the island to be opened on the phone,
+not only kept (also on the same Wi-Fi). The phone opens it only if it is a plain `http(s)` address, `t` is within two
+minutes, and the phone is unlocked and in use; otherwise, and in older apps, it is an ordinary text. Senders use
+`text/plain` again once two minutes have passed.
+
+### Taking a file back
+
+For a few seconds the sender of a file may ask for it back, with the signal `take-back` `{id}` (the id the phone knows
+it by: the relay's `msgId`, or the message id on the same Wi-Fi). Through a relay the PC deletes the message there
+first. The phone answers `took-back` `{id, how}`:
+
+- `taken`: it was untouched, and is deleted (or stopped, if it was still arriving);
+- `used`: it was opened, copied or pasted, or came more than 30 seconds ago, so it stays;
+- `unknown`: the phone doesn't have it.
+
+The same works the other way round. Once the PC has saved a file it says `returnable` `{id, seconds}`: for that long the
+phone may ask with `take-back` `{id}`, and the PC answers `took-back` the same way. For the PC `used` also means: open in
+a program right now, changed, renamed or moved. It puts the file into the Recycle Bin. Texts can't be taken back.
+
+The phone only ever deletes a file that it received under that id in the last 30 seconds. A PC offers this only if the
+phone's `status` signal lists `take-back` in `can` (words separated by spaces: what this app version understands).
+
 ### Replay protection (receiver)
 The relay could re-serve a message it already delivered. Receivers therefore:
 1. reject meta whose `t` is more than **48 h** in the past or more than **6 h** in the future (stale), and
@@ -217,7 +241,7 @@ prevents replays) and:
 | `withdraw` | phone → pc | `id` | cancelled on the phone |
 | `received` | pc → phone | `id` | an offer that was saved before (the answer to the last try got lost) |
 | `refuse` | pc → phone | `id`, `why` | the PC can't take it: without this a closed connection means "offer it again" |
-| `unpair` | both | — | the pairing was removed |
+| `unpair` | both | — | the pairing was removed. The phone forgets the PC and hangs up. If it wasn't reachable, the PC keeps that pairing's secret (encrypted, at most 14 days) only to connect once more and say so |
 
 ### Transfers
 One connection per message. `id` = b64url of 8 random bytes, made once per message and kept for every retry; the receiver
@@ -225,6 +249,8 @@ remembers the ids it saved (in the same list as the relay's `noncePrefix`es), so
 is later sent through the relay instead gets a fresh `noncePrefix` there: on the relay it is part of the encryption nonce and
 must never be used for two uploads. `type` is `file` or `text`. `offer` and `put` may carry `thumb`: b64url of a small JPEG or PNG
 (at most 48 KiB, 512 px) to show while the real thing is on its way.
+A file's `put` may carry `after` (how many files wait right behind it) and `rest` (their bytes together): the phone shows such
+files as one. Both may change from file to file, and the phone never relies on them for anything but what it shows.
 
 ```
 PC sends:   {"kind":"put","id","type","name","size","mime","t"}  →  {"kind":"go","from":n} | {"kind":"no","why"}
@@ -244,3 +270,120 @@ PC fetches: {"kind":"get","id","from":n}                          →  {"kind":"
 Both sides prove they know the pairing secret, and everything after the handshake is encrypted and can't be changed or
 replayed. Someone on the same network can see that the two devices talk and how much, not what. As on the relay, someone who
 later gets hold of the pairing secret could read traffic they recorded earlier.
+
+### Scanning with the phone's camera
+
+If the phone's `can` lists `scan`, the PC may send `scan {id}` (`id`: 16 random bytes, base64url). The phone opens its own
+camera app as from its icon, so the camera's document scanner is there; new pictures it saves are the pages (this needs access
+to the photos; without it the camera is asked for one photo at a time, into a file Island made for it). Island has no camera
+permission. It answers with
+`scan-state {id, state, pages, name?}`:
+
+- `open` the camera is open · `tap` a notification waits for a tap (the phone was locked) · `pages` that many so far
+- `away` the camera was closed without a page: the PC takes its pill down, but a page can still come
+- `making` with `name`, the file's name: `Scan, 1 page.jpg` or `Scan, 3 pages.pdf` · `cancelled`
+
+`scan-stop {id}` from the PC ends the scan, unless its file is being made already. The camera app stays open.
+
+The file itself then goes the normal way. The PC knows it by that name, once, for 10 minutes. A PDF from the app has one
+page per photo and holds the JPEGs unchanged; the PC shows the first three without a PDF reader. Text and QR codes in photos
+are read on the PC; a code gets a button only if it is a plain http(s) link without a user name in it.
+
+### The phone as a slideshow's clicker
+
+If the phone's `can` lists `click`, the PC sends `present {on, seconds}` when a slideshow starts (`seconds`: how long it has
+been running) and `present {on: false}` when it ends. The phone answers `clicker {state}`: `tap` while it asks
+whether it should be the clicker (nothing opens by itself), and `open` once the user said yes, which may be much later. Then, from the phone:
+
+- `click {do}`: `next` or `back`. The PC presses Page Down or Page Up, and only while the slideshow is in front; otherwise
+  it presses nothing and answers `present {on: true, behind: true}`.
+- `laser {on, x, y}`: where the red dot is, 0 to 1 across the slide; `on: false` when it is let go. Only sent over the Wi-Fi
+  connection, never through the relay. The dot goes out after a second without news.
+
+Without a slideshow on screen the PC ignores all of these.
+
+### Going on with a video
+
+If the phone's `can` lists `watch`, the PC may send `watch {id, video, at}`: a random `id` as above, the 11 characters that
+name a YouTube video, and the second it was at. The phone builds the address itself, so nothing but a YouTube video can be
+opened this way. It answers `watching {id, state}`: `open`, or `tap` when a notification waits. The PC pauses the video when
+it asks and plays it again if no answer comes within 6 seconds.
+
+### The newest photos
+
+Only over the Wi-Fi connection, and only while the phone's owner allows it (photo access, and the switch in the app). The
+phone sends `shelf {photos, fresh?}` when the PC connects and whenever its five newest pictures change: `photos` holds
+messages as in an `offer` (`id`, `name`, `size`, `mime`, `t`, `thumb`) plus `shot` (a screenshot); `fresh` is the `id` of
+a screenshot taken this moment. An empty list takes everything away.
+
+The PC fetches a picture with an ordinary `get` when it is copied or dragged out, never before. The `id`s are random and
+made by the phone; anything it didn't list is answered with `no`. The PC keeps fetched pictures in its temporary folder for
+a day, accepts only picture names, and marks them as coming from outside.
+
+### The shared tray
+
+Only over the Wi-Fi connection, and only while the PC's owner leaves it switched on. The app says `tray` in `can`; then the
+PC sends `tray {items}` when the phone connects and whenever its File Tray changes, or `tray {off: true}`. Once it has that
+list the phone answers with its own `tray {items}`. Each side always sends its whole list: at most 20 messages as in an
+`offer` (`id`, `name`, `size`, `mime`, `t`, `thumb`), never paths, folders or pasted text.
+
+`tray-get {id}` asks for one, and the other side sends it like any other file. `tray-drop {id}` takes one off the tray it
+is on; the file itself stays. Both only work for an `id` the receiver listed itself. The `id`s are random and each side
+makes its own, so a file that is on both is recognised by its name and size.
+
+## A friend without the app
+
+Files dropped on "A friend" are offered to one browser on the same network. This is the only time the PC listens on a
+port: while the card with the QR code is up (at most 10 minutes, or until a download under way ends), and only on its
+address in that network.
+
+- The code is `http://<PC>:<port>/<22 characters>`: 128 random bits, new for every drop. Any other path is a 404.
+- `/<token>` is a small page, `/<token>/0`, `/1`… the files (`GET`, `HEAD`, one `Range`), always as a download,
+  `/<token>/i` a small picture and `/<token>/s` how far each file is.
+- The first phone that starts a download is the only one from then on. A file counts as delivered when its last byte
+  was sent and the other side closed the connection properly; then it can't be downloaded again.
+- It is plain HTTP, because a browser would warn about a certificate it doesn't know. So someone who can listen in on
+  the same Wi-Fi could read along. Between the PC and its own phone everything is encrypted; here it is not.
+
+### Signing with a finger
+
+If the phone's `can` lists `sign`, the PC may send `sign {id}` (`id`: 16 random bytes, base64url). The phone opens an empty
+pad, or shows a notification while it is locked, and answers `signing {id, state, dots?}`: `tap` a notification waits ·
+`open` the pad is open · `closed` it was left without a signature · `done` with `dots`, how many were sent in all.
+
+While somebody writes, the ink comes as `ink {id, s, p}`: `s` counts the pieces from 0, `p` is a flat list of `x, y, width`
+in 1/10000 of the pad's short side; a width of 0 lifts the pen. `ink {id, clear: true}` starts again. At most 100 dots are in a piece, so
+it fits through a relay too. If the PC misses a piece it says `sign-again {id}` and gets everything from the start.
+`sign-stop {id}` from the PC closes the pad. Neither side stores the signature: the phone forgets it when the pad is closed.
+
+### What the PC watches, while nobody is there
+
+If the phone's `can` lists `along`, the PC sends `along {items}` while it is locked or its screen is off and something is going
+on, and `along {off: true}` when somebody is back. `items` is always the whole list, at most three that are going on and three
+that are ready, each `{k, t, s, p?, left?, timer?, d?, r?}`: `k` a key that stays the same, `t` the name to show, `s` 0 going on,
+1 waiting or paused, 2 something is wrong, 3 ready, `p` percent, `left` seconds, `d` bytes
+that have arrived, `r` bytes a second (app 1.6.1 and later show both). One that is missing was stopped. With `timer` the
+phone counts down by itself and says when it is over, also if the PC is out of reach.
+
+It is sent when a percent changes (at most every 3 seconds, 10 through a relay), at once for news, and every 30 seconds as a sign of
+life. After 95 seconds of silence the phone says when it last heard from the PC; after two hours it takes the list down.
+
+### Tools that need both: numbers, tickets, the note, face down, the alarm, earbuds
+
+The phone lists what it knows in `can`: `number`, `ticket`, `note`, `buds`, and `face` if it has the sensors. Its `status` also says
+`alarm` (Unix ms of the next alarm, 0 for none) and, once it has measured it, `idle` (percent of battery it uses in an hour of lying
+around). Everything is started by the PC, and only while the two are linked; the phone never dials, writes or switches by itself.
+
+| kind | direction | fields | meaning |
+|---|---|---|---|
+| `status-request` | pc → phone | `wants` (words, may be missing) | the PC would like to hear by itself about `face`, and can show a `note`. The phone watches its sensors only while somebody wants to know |
+| `number` | pc → phone | `id`, `how` (`call` or `write`), `number` (`+` and 5 to 15 digits) | show the dialer with this number in it, or a chat with it |
+| `numbered` | phone → pc | `id`, `state` (`open` or `tap`) | it is on the screen, or waits in a notification |
+| `ticket` | pc → phone | `id`, `n`, `of`, `sort`, `name`, `when`, `at` (Unix ms), `seat`, `size`, `bits` | one code of a ticket. `size` is 21 to 97 dots a side; `bits` is b64url of the dots row by row, the highest bit first, 1 = dark. The file itself follows as a normal message |
+| `ticketed` | phone → pc | `id` | all `of` codes are kept there. They are deleted a day after `at` |
+| `face` | phone → pc | `down` (bool) | it was laid on its face, or turned back |
+| `note` | pc → phone | `on`, `text`, `changed` (only after a change: did it work?) | a note hangs on the locked PC, or doesn't any more |
+| `note` | phone → pc | `text` (at most 90 letters) | write this on it instead. Ignored unless a note hangs there |
+| `buds` | pc → phone | `id` | which Bluetooth earphones play this phone's sound? |
+| `buds` | phone → pc | `id`, `name` (empty: none), `busy` (a call) | the answer |
+| `buds-go` | pc → phone | `name` | they didn't come to the PC: lead the user to where they can be let go |
