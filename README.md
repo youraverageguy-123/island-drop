@@ -162,10 +162,11 @@ Also in the app:
 
 ## Sponsors
 
-Island is free and has no ads. If it makes your day easier, you can [sponsor its development on GitHub](https://github.com/sponsors/youraverageguy-123), once or every month. Everyone who does is thanked here by name, if they like.
+Island is free and has no ads. If it makes your day easier, you can [sponsor its development on GitHub](https://github.com/sponsors/youraverageguy-123), once or every month. Everyone who sponsors publicly is thanked here by name. The list updates itself once a day.
 
-<!-- One line for each sponsor, and take the "Nobody yet" line out:  - [Name](https://github.com/name) -->
+<!-- sponsors:start -->
 *Nobody yet. You could be the first.* 💙
+<!-- sponsors:end -->
 
 ## Privacy
 

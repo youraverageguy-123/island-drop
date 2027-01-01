@@ -1,0 +1,30 @@
+# Once a day: writes the public sponsors into the README. By hand: Actions > Sponsors list > Run workflow
+name: Sponsors list
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/sponsors.*", ".github/workflows/sponsors.yml"]
+permissions:
+  contents: write
+concurrency: sponsors
+jobs:
+  list:
+    if: github.repository == 'youraverageguy-123/island-drop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Ask GitHub for the sponsors
+        run: python3 .github/sponsors.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Save the list if it has changed
+        run: |
+          git diff --quiet README.md && exit 0
+          git config user.name "youraverageguy-123"
+          git config user.email "225050913+youraverageguy-123@users.noreply.github.com"
+          git commit -m "Update the list of sponsors" README.md
+          git push
