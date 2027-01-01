@@ -160,6 +160,13 @@ Also in the app:
 - **You like it?** Please give this page a ⭐ at the top right, and tell a friend. That is how others find it.
 - **Something isn't right, or missing?** Please [open an issue](https://github.com/youraverageguy-123/island-drop/issues/new). Say which phone you have, what you did and what happened. A picture helps.
 
+## Sponsors
+
+Island is free and has no ads. If it makes your day easier, you can [sponsor its development on GitHub](https://github.com/sponsors/youraverageguy-123), once or every month. Everyone who does is thanked here by name, if they like.
+
+<!-- One line for each sponsor, and take the "Nobody yet" line out:  - [Name](https://github.com/name) -->
+*Nobody yet. You could be the first.* 💙
+
 ## Privacy
 
 - **Only your two devices can read it.** What they send each other is encrypted from end to end with a key that is in the code you scan.
